@@ -1,0 +1,17 @@
+{
+  "name": "vantage-claude-plugin",
+  "owner": {
+    "name": "Vantage"
+  },
+  "plugins": [
+    {
+      "name": "vantage",
+      "source": "./plugins/vantage",
+      "description": "Connect Claude Code usage telemetry and a Vantage classifier.",
+      "category": "developer-tools"
+    }
+  ],
+  "metadata": {
+    "description": "Vantage plugins for Claude Code."
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "name": "vantage",
+  "version": "0.1.0",
+  "description": "Connect Claude Code usage telemetry and a Vantage classifier.",
+  "author": {
+    "name": "Vantage"
+  },
+  "homepage": "https://www.vantage.sh",
+  "repository": "https://github.com/vantage-sh/vantage-claude-plugin",
+  "network": {
+    "hosts": [
+      "api.vantage.sh",
+      "ingest.vantage.sh"
+    ]
+  },
+  "icon": "./.claude-plugin/icon.png"
+}

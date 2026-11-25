@@ -1,0 +1,58 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": [
+              "-E",
+              "-s",
+              "-B",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/vantage.py",
+              "hook"
+            ],
+            "timeout": 8
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": [
+              "-E",
+              "-s",
+              "-B",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/vantage.py",
+              "hook"
+            ],
+            "timeout": 8
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": [
+              "-E",
+              "-s",
+              "-B",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/vantage.py",
+              "hook"
+            ],
+            "timeout": 8
+          }
+        ]
+      }
+    ]
+  }
+}
