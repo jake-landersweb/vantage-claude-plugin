@@ -108,7 +108,8 @@ class PluginTest(unittest.TestCase):
             cache = self.home / "vantage" / "classifier.json"
             self.assertFalse((cache.parent / "classifier-token").exists())
             self.assertNotIn(CLASSIFIER_TOKEN, cache.read_text())
-            turn, _ = begin_turn(self.home, "managed-session", self.home)
+            prompt_id = "550e8400-e29b-41d4-a716-446655440000"
+            begin_turn(self.home, "managed-session", prompt_id, self.home)
             request = {
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -117,7 +118,7 @@ class PluginTest(unittest.TestCase):
                     "name": "set_turn_attribution",
                     "arguments": {
                         "session_id": "managed-session",
-                        "turn_id": turn,
+                        "prompt_id": prompt_id,
                         "tags": {"purpose": "development"},
                     },
                 },
@@ -140,7 +141,8 @@ class PluginTest(unittest.TestCase):
     def test_managed_token_takes_precedence_and_rotation_invalidates_old_attribution(self, fetch):
         refresh_classifier(self.home, CLASSIFIER_TOKEN)
         local_token_file = self.home / "vantage" / "classifier-token"
-        turn, _ = begin_turn(self.home, "managed-session", self.home)
+        prompt_id = "550e8400-e29b-41d4-a716-446655440000"
+        begin_turn(self.home, "managed-session", prompt_id, self.home)
 
         with patch.dict(os.environ, {CLASSIFIER_TOKEN_ENV: "vntg_cr_rotated.test.signature"}):
             self.assertIsNone(classifier_state(self.home))
@@ -148,8 +150,8 @@ class PluginTest(unittest.TestCase):
             fetch.assert_called_with(CLASSIFIER, "vntg_cr_rotated.test.signature")
             self.assertEqual(local_token_file.read_text().strip(), CLASSIFIER_TOKEN)
             with self.assertRaisesRegex(SetupError, "no longer current"):
-                set_turn_attribution(self.home, "managed-session", turn, {"purpose": "research"})
-            _, inherited = begin_turn(self.home, "managed-session", self.home)
+                set_turn_attribution(self.home, "managed-session", prompt_id, {"purpose": "research"})
+            _, inherited = begin_turn(self.home, "managed-session", "next-prompt", self.home)
             self.assertIsNone(inherited)
 
             fetch.side_effect = VantageHTTPError(401)
@@ -163,28 +165,32 @@ class PluginTest(unittest.TestCase):
         payload = {
             "hook_event_name": "UserPromptSubmit",
             "session_id": "session-1",
+            "prompt_id": "550e8400-e29b-41d4-a716-446655440000",
             "cwd": str(self.home),
             "prompt": "do not persist this message",
             "transcript_path": "/example/secret.jsonl",
         }
+        self.assertIsNone(hook(self.home, {key: value for key, value in payload.items() if key != "prompt_id"}))
         output = hook(self.home, payload)
         self.assertEqual(output["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit")
         self.assertNotIn(payload["prompt"], json.dumps(output))
         database_path = self.home / "vantage" / "turns.sqlite3"
         self.assertNotIn(payload["prompt"].encode(), database_path.read_bytes())
         self.assertNotIn(payload["transcript_path"].encode(), database_path.read_bytes())
-        turn, inherited = begin_turn(self.home, "session-1", self.home)
-        self.assertIsNone(inherited)
+        prompt_id = payload["prompt_id"]
+        additional_context = output["hookSpecificOutput"]["additionalContext"]
+        self.assertIn(json.dumps({"session_id": "session-1", "prompt_id": prompt_id}), additional_context)
+        self.assertNotIn("Current tags:", additional_context)
 
-        set_turn_attribution(self.home, "session-1", turn, {"purpose": "development"})
-        next_turn, inherited = begin_turn(self.home, "session-1", self.home)
+        set_turn_attribution(self.home, "session-1", prompt_id, {"purpose": "development"})
+        _, inherited = begin_turn(self.home, "session-1", "next-prompt", self.home)
         self.assertEqual(json.loads(inherited), {"purpose": "development"})
         with self.assertRaisesRegex(SetupError, "no longer current"):
-            set_turn_attribution(self.home, "session-1", turn, {"purpose": "research"})
-        set_turn_attribution(self.home, "session-1", next_turn, {})
-        _, inherited = begin_turn(self.home, "session-1", self.home)
+            set_turn_attribution(self.home, "session-1", prompt_id, {"purpose": "research"})
+        set_turn_attribution(self.home, "session-1", "next-prompt", {})
+        _, inherited = begin_turn(self.home, "session-1", "third-prompt", self.home)
         self.assertEqual(json.loads(inherited), {})
-        _, inherited = begin_turn(self.home, "session-1", self.home / "another-project")
+        _, inherited = begin_turn(self.home, "session-1", "fourth-prompt", self.home / "another-project")
         self.assertIsNone(inherited)
 
     def test_mcp_entry_point_lists_tool_and_returns_a_structured_error(self):
@@ -194,7 +200,7 @@ class PluginTest(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
             {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
                 "name": "set_turn_attribution",
-                "arguments": {"session_id": "test-session", "turn_id": "test-turn", "tags": {}},
+                "arguments": {"session_id": "test-session", "prompt_id": "test-prompt", "tags": {}},
             }},
         ]
         result = subprocess.run(

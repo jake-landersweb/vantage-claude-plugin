@@ -13,7 +13,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "plugins" / "vantage" / "scripts
 sys.path.insert(0, str(SCRIPTS))
 
 import attribution_sender as sender
-from attribution import begin_turn, hook, set_turn_attribution
+from attribution import hook, set_turn_attribution
 from configuration import CLASSIFIER_TOKEN_ENV, refresh_classifier, write_json
 
 
@@ -55,18 +55,28 @@ class SenderTest(unittest.TestCase):
     @patch("attribution_sender.export")
     def test_stop_sends_completed_tags_once_and_excludes_hook_content(self, export, _git, _fetch, wake):
         refresh_classifier(self.home, CLASSIFIER)
-        turn, _ = begin_turn(self.home, "session", self.home)
-        set_turn_attribution(self.home, "session", turn, {"ticket": "VAN-4159"})
+        prompt_id = "550e8400-e29b-41d4-a716-446655440000"
+        hook(self.home, {
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "session",
+            "prompt_id": prompt_id,
+            "cwd": str(self.home),
+        })
+        set_turn_attribution(self.home, "session", prompt_id, {"ticket": "VAN-4159"})
         payload = {
             "hook_event_name": "Stop",
             "session_id": "session",
+            "prompt_id": prompt_id,
             "last_assistant_message": "private response",
             "transcript_path": "/private/transcript.jsonl",
         }
         with self.managed():
+            hook(self.home, {**payload, "prompt_id": "stale-prompt"})
+            hook(self.home, {**payload, "prompt_id": None})
+            self.assertEqual(sender.queue_status(self.home)["pending"], 0)
             hook(self.home, payload)
             hook(self.home, payload)
-            self.assertEqual(wake.call_count, 2)
+            self.assertEqual(wake.call_count, 3)
             self.assertEqual(sender.queue_status(self.home)["pending"], 1)
             self.assertEqual(sender.flush(self.home), 1)
             hook(self.home, payload)
@@ -78,7 +88,8 @@ class SenderTest(unittest.TestCase):
         self.assertNotIn(payload["last_assistant_message"], serialized)
         self.assertNotIn(payload["transcript_path"], serialized)
         event = json.loads(rows[0][2])
-        self.assertEqual(event["turn.id"], turn)
+        self.assertEqual(event["prompt.id"], prompt_id)
+        self.assertNotIn("turn.id", event)
         self.assertEqual(event["agent"], "claude_code")
         state = json.loads(event["state"])
         self.assertEqual(state["tags"], {"ticket": "VAN-4159"})
@@ -135,7 +146,7 @@ class SenderTest(unittest.TestCase):
         self.assertIn(sender.attribute("vantage.source", "claude_code_hook"), resource["resource"]["attributes"])
         event = resource["scopeLogs"][0]["logRecords"][0]
         self.assertEqual(event["body"]["stringValue"], "vantage.turn_attribution")
-        self.assertIn(sender.attribute("turn.id", "tu-1"), event["attributes"])
+        self.assertIn(sender.attribute("prompt.id", "tu-1"), event["attributes"])
 
         response.read.return_value = b'{"partialSuccess":{"rejectedLogRecords":"1"}}'
         with self.assertRaises(sender.ExportRejected):
