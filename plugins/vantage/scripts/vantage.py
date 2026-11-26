@@ -24,10 +24,10 @@ TOOL = {
         "type": "object",
         "properties": {
             "session_id": {"type": "string", "description": "Session ID from the Vantage hook."},
-            "turn_id": {"type": "string", "description": "Turn ID from the Vantage hook."},
+            "prompt_id": {"type": "string", "description": "Claude prompt ID from the Vantage hook."},
             "tags": {"type": "object", "additionalProperties": {"type": "string"}},
         },
-        "required": ["session_id", "turn_id", "tags"],
+        "required": ["session_id", "prompt_id", "tags"],
         "additionalProperties": False,
     },
 }
@@ -54,7 +54,7 @@ def mcp_result(home, method, params):
             raise SetupError("Unknown Vantage tool.")
         arguments = params.get("arguments", {})
         if not isinstance(arguments, dict) or arguments.keys() != set(TOOL["inputSchema"]["required"]):
-            raise SetupError("Provide session_id, turn_id, and the complete tags object.")
+            raise SetupError("Provide session_id, prompt_id, and the complete tags object.")
         set_turn_attribution(home, **arguments)
     except LOCAL_ERRORS as error:
         message = str(error) if isinstance(error, SetupError) else "Local Vantage state is unavailable."

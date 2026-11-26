@@ -113,9 +113,9 @@ def sender_lock(home):
         connection.close()
 
 
-def queue_turn(home, token, session_id, turn_id, observation, tags):
+def queue_turn(home, token, session_id, prompt_id, observation, tags):
     ended_ns = time.time_ns()
-    event_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"vantage/claude_code/turn/{session_id}/{turn_id}"))
+    event_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"vantage/claude_code/turn/{session_id}/{prompt_id}"))
     facts = {
         key: observation[key]
         for key in ("repository", "branch", "commit")
@@ -132,7 +132,7 @@ def queue_turn(home, token, session_id, turn_id, observation, tags):
         "event.name": EVENT_NAME,
         "event_id": event_id,
         "session.id": session_id,
-        "turn.id": turn_id,
+        "prompt.id": prompt_id,
         "revision": 1,
         "state": json.dumps(state, separators=(",", ":"), sort_keys=True),
         "vantage.capture.source": "Stop",
