@@ -12,20 +12,18 @@ import urllib.request
 import uuid
 
 from configuration import (
-    CLASSIFIER_TOKEN_ENV,
-    INGEST,
+    DEFAULT_INGEST_ENDPOINT,
     NoRedirect,
     SetupError,
     digest,
+    ingest_endpoint,
     private_dir,
     read_json,
-    settings_and_env,
     token_ok,
 )
 
 
 INGEST_TOKEN_ENV = "VANTAGE_CLAUDE_INGEST_TOKEN"
-ENDPOINT = f"{INGEST}/v1/logs"
 EVENT_NAME = "vantage.turn_attribution"
 SERVICE_NAME = "vantage-agent-hook"
 BATCH_SIZE = 32
@@ -43,25 +41,14 @@ class ExportUnavailable(Exception):
         self.retry_after = retry_after
 
 
-def ingest_token(home):
-    configured = os.environ.get(INGEST_TOKEN_ENV)
-    if configured is not None or CLASSIFIER_TOKEN_ENV in os.environ:
-        return configured if token_ok(configured, "vntg_ti_") else None
+def ingest_token():
+    token = os.environ.get(INGEST_TOKEN_ENV)
+    return token if token_ok(token, "vntg_ti_") else None
 
-    _, _, env = settings_and_env(home)
-    if env.get("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") != ENDPOINT:
-        return None
-    if env.get("CLAUDE_CODE_ENABLE_TELEMETRY") != "1" or env.get("OTEL_LOGS_EXPORTER") != "otlp":
-        return None
-    header = env.get("OTEL_EXPORTER_OTLP_LOGS_HEADERS") or env.get("OTEL_EXPORTER_OTLP_HEADERS")
-    if not isinstance(header, str):
-        return None
-    for entry in header.split(","):
-        key, _, value = entry.strip().partition("=")
-        scheme, _, token = value.strip().partition(" ")
-        if key.strip().lower() == "authorization" and scheme.lower() == "bearer" and token_ok(token, "vntg_ti_"):
-            return token
-    return None
+
+def queue_credential(token, destination):
+    # Keep production entries made by older plugin versions drainable.
+    return digest(token if destination == DEFAULT_INGEST_ENDPOINT else destination + "\0" + token)
 
 
 def database_path(home, name):
@@ -118,7 +105,7 @@ def queue_turn(home, token, session_id, prompt_id, observation, tags):
     event_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"vantage/claude_code/turn/{session_id}/{prompt_id}"))
     facts = {
         key: observation[key]
-        for key in ("repository", "branch", "commit")
+        for key in ("repository", "branch", "commit", "default_ref", "ticket")
         if isinstance(observation.get(key), str)
     }
     manifest = Path(__file__).resolve().parents[1] / ".claude-plugin" / "plugin.json"
@@ -142,7 +129,7 @@ def queue_turn(home, token, session_id, prompt_id, observation, tags):
     with outbox(home) as connection:
         connection.execute(
             "INSERT OR IGNORE INTO events (event_id, credential, timestamp_ns, payload) VALUES (?, ?, ?, ?)",
-            (event_id, digest(token), ended_ns, json.dumps(payload, separators=(",", ":"))),
+            (event_id, queue_credential(token, ingest_endpoint()), ended_ns, json.dumps(payload, separators=(",", ":"))),
         )
 
 
@@ -175,7 +162,7 @@ def encode_logs(rows):
 
 def export(rows, token):
     request = urllib.request.Request(
-        ENDPOINT,
+        ingest_endpoint(),
         data=encode_logs(rows),
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
     )
@@ -215,10 +202,10 @@ def export(rows, token):
 
 
 def flush(home):
-    token = ingest_token(home)
+    token = ingest_token()
     if not token:
         return 0
-    credential = digest(token)
+    credential = queue_credential(token, ingest_endpoint())
     with sender_lock(home) as acquired:
         if not acquired:
             return 0
@@ -281,7 +268,7 @@ def queue_status(home):
 def start_sender(home):
     if not (home / "vantage" / "attribution-outbox.sqlite3").is_file():
         return
-    if not ingest_token(home):
+    if not ingest_token():
         return
     options = (
         {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}

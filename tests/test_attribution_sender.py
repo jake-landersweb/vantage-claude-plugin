@@ -2,6 +2,7 @@ from email.message import Message
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -14,12 +15,11 @@ sys.path.insert(0, str(SCRIPTS))
 
 import attribution_sender as sender
 from attribution import hook, set_turn_attribution
-from configuration import CLASSIFIER_TOKEN_ENV, refresh_classifier, write_json
+from configuration import CLASSIFIER_TOKEN_ENV, DEFAULT_INGEST_ENDPOINT, INGEST_ENDPOINT_ENV, write_json
 
 
 TOKEN = "vntg_ti_test.attribution.signature"
 OTHER_TOKEN = "vntg_ti_other.attribution.signature"
-CLASSIFIER = "vntg_cr_test.attribution.signature"
 
 
 class SenderTest(unittest.TestCase):
@@ -31,30 +31,26 @@ class SenderTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop(sender.INGEST_TOKEN_ENV, None)
+        os.environ.pop(INGEST_ENDPOINT_ENV, None)
         os.environ.pop(CLASSIFIER_TOKEN_ENV, None)
 
     def managed(self, token=TOKEN):
         return patch.dict(os.environ, {sender.INGEST_TOKEN_ENV: token})
 
-    def test_uses_individual_logs_token_and_respects_managed_credentials(self):
+    def test_only_uses_managed_ingest_token(self):
         write_json(self.home / "settings.json", {"env": {
-            "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
-            "OTEL_LOGS_EXPORTER": "otlp",
-            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": sender.ENDPOINT,
-            "OTEL_EXPORTER_OTLP_HEADERS": f"Authorization=Bearer {TOKEN}",
+            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": DEFAULT_INGEST_ENDPOINT,
+            "OTEL_EXPORTER_OTLP_LOGS_HEADERS": f"Authorization=Bearer {TOKEN}",
         }})
-        self.assertEqual(sender.ingest_token(self.home), TOKEN)
-        with patch.dict(os.environ, {CLASSIFIER_TOKEN_ENV: CLASSIFIER}):
-            self.assertIsNone(sender.ingest_token(self.home))
-            with self.managed(OTHER_TOKEN):
-                self.assertEqual(sender.ingest_token(self.home), OTHER_TOKEN)
+        self.assertIsNone(sender.ingest_token())
+        with self.managed(OTHER_TOKEN):
+            self.assertEqual(sender.ingest_token(), OTHER_TOKEN)
 
     @patch("attribution.start_sender")
-    @patch("configuration.get_json", return_value={"classifier_markdown": "# Classifier"})
+    @patch("attribution.classifier_state", return_value={"credential": "managed", "markdown": "# Classifier"})
     @patch("attribution.git_observation", return_value=("repo", {"repository": "core", "branch": "main"}))
     @patch("attribution_sender.export")
-    def test_stop_sends_completed_tags_once_and_excludes_hook_content(self, export, _git, _fetch, wake):
-        refresh_classifier(self.home, CLASSIFIER)
+    def test_stop_sends_completed_tags_once_and_excludes_hook_content(self, export, _git, _classifier, wake):
         prompt_id = "550e8400-e29b-41d4-a716-446655440000"
         hook(self.home, {
             "hook_event_name": "UserPromptSubmit",
@@ -62,7 +58,7 @@ class SenderTest(unittest.TestCase):
             "prompt_id": prompt_id,
             "cwd": str(self.home),
         })
-        set_turn_attribution(self.home, "session", prompt_id, {"ticket": "VAN-4159"})
+        set_turn_attribution(self.home, "session", prompt_id, {"ticket": "EXAMPLE-123"})
         payload = {
             "hook_event_name": "Stop",
             "session_id": "session",
@@ -70,13 +66,19 @@ class SenderTest(unittest.TestCase):
             "last_assistant_message": "private response",
             "transcript_path": "/private/transcript.jsonl",
         }
+        hook(self.home, {
+            "hook_event_name": "UserPromptSubmit", "session_id": "session",
+            "prompt_id": "next-prompt", "cwd": str(self.home),
+        })
+        pending_at_launch = []
+        wake.side_effect = lambda home: pending_at_launch.append(sender.queue_status(home)["pending"])
         with self.managed():
             hook(self.home, {**payload, "prompt_id": "stale-prompt"})
             hook(self.home, {**payload, "prompt_id": None})
             self.assertEqual(sender.queue_status(self.home)["pending"], 0)
             hook(self.home, payload)
             hook(self.home, payload)
-            self.assertEqual(wake.call_count, 3)
+            self.assertEqual(pending_at_launch, [0, 1, 1])
             self.assertEqual(sender.queue_status(self.home)["pending"], 1)
             self.assertEqual(sender.flush(self.home), 1)
             hook(self.home, payload)
@@ -92,8 +94,24 @@ class SenderTest(unittest.TestCase):
         self.assertNotIn("turn.id", event)
         self.assertEqual(event["agent"], "claude_code")
         state = json.loads(event["state"])
-        self.assertEqual(state["tags"], {"ticket": "VAN-4159"})
+        self.assertEqual(state["tags"], {"ticket": "EXAMPLE-123"})
         self.assertEqual(state["git"], [{"facts": {"repository": "core", "branch": "main"}}])
+
+    @patch("attribution.start_sender")
+    @patch("attribution.git_observation", return_value=("repo", {"branch": "main"}))
+    @patch("attribution_sender.export")
+    def test_stop_exports_git_context_for_a_turn_without_a_classifier(self, export, _git, _wake):
+        reference = {"session_id": "session", "prompt_id": "prompt"}
+        with self.managed():
+            self.assertIsNone(hook(self.home, {
+                **reference, "hook_event_name": "UserPromptSubmit", "cwd": str(self.home),
+            }))
+            hook(self.home, {**reference, "hook_event_name": "Stop"})
+            self.assertEqual(sender.flush(self.home), 1)
+        rows, _ = export.call_args.args
+        state = json.loads(json.loads(rows[0][2])["state"])
+        self.assertEqual(state["tags"], {})
+        self.assertEqual(state["git"], [{"facts": {"branch": "main"}}])
 
     @patch("attribution_sender.export")
     def test_retries_same_events_after_backoff_and_keeps_other_credentials_separate(self, export):
@@ -113,6 +131,43 @@ class SenderTest(unittest.TestCase):
         first, second = export.call_args_list
         self.assertEqual(first, second)
         self.assertEqual(sender.queue_status(self.home)["pending"], 0)
+
+    @patch("attribution_sender.export")
+    def test_a_cancelled_export_remains_queued_and_session_start_launches_a_sender(self, export):
+        sender.queue_turn(self.home, TOKEN, "session", "prompt", {}, {})
+        with self.managed():
+            export.side_effect = KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                sender.flush(self.home)
+            self.assertEqual(sender.queue_status(self.home)["pending"], 1)
+            with patch("attribution_sender.subprocess.Popen") as spawn:
+                hook(self.home, {"hook_event_name": "SessionStart"})
+                args, options = spawn.call_args
+                self.assertEqual(args[0][-1], "flush-attribution")
+                self.assertEqual(options["stdin"], subprocess.DEVNULL)
+                self.assertEqual(options["stdout"], subprocess.DEVNULL)
+                self.assertEqual(options["stderr"], subprocess.DEVNULL)
+                if os.name == "nt":
+                    self.assertTrue(options["creationflags"] & subprocess.DETACHED_PROCESS)
+                else:
+                    self.assertTrue(options["start_new_session"])
+            export.side_effect = None
+            self.assertEqual(sender.flush(self.home), 1)
+        self.assertEqual(export.call_args_list[0], export.call_args_list[1])
+
+    @patch("attribution_sender.export")
+    def test_switching_destinations_does_not_send_queued_records_to_the_new_endpoint(self, export):
+        with self.managed(), patch.dict(os.environ, {
+            INGEST_ENDPOINT_ENV: "https://ingest-staging.vantage.sh/v1/logs",
+        }):
+            sender.queue_turn(self.home, TOKEN, "session", "staging-prompt", {}, {})
+        with self.managed():
+            self.assertEqual(sender.flush(self.home), 0)
+        export.assert_not_called()
+        with self.managed(), patch.dict(os.environ, {
+            INGEST_ENDPOINT_ENV: "https://ingest-staging.vantage.sh/v1/logs",
+        }):
+            self.assertEqual(sender.flush(self.home), 1)
 
     @patch("attribution_sender.export", side_effect=sender.ExportRejected())
     def test_rejected_events_remain_available_without_another_send(self, export):
@@ -153,7 +208,7 @@ class SenderTest(unittest.TestCase):
             sender.export(rows, TOKEN)
         headers = Message()
         headers["Retry-After"] = "22"
-        transport.open.side_effect = HTTPError(sender.ENDPOINT, 503, "retry", headers, None)
+        transport.open.side_effect = HTTPError(DEFAULT_INGEST_ENDPOINT, 503, "retry", headers, None)
         with self.assertRaises(sender.ExportUnavailable) as error:
             sender.export(rows, TOKEN)
         self.assertEqual(error.exception.retry_after, 22)

@@ -5,21 +5,18 @@ import sys
 
 from attribution import hook, set_turn_attribution
 from attribution_sender import flush, ingest_token, queue_status
-from configuration import (
-    SetupError,
-    claude_home,
-    configure_telemetry,
-    disconnect_telemetry,
-    read_token,
-    refresh_classifier,
-    settings_lock,
-    status,
-)
+from configuration import SetupError, claude_home, classifier_state, ingest_endpoint
 
 
 TOOL = {
     "name": "set_turn_attribution",
-    "description": "Replace the complete local attribution for the current Claude Code turn.",
+    "description": (
+        "Replace the complete local attribution for the current Claude Code turn using the hook's "
+        "session_id and prompt_id. Pass every selected classifier dimension as a key with a string "
+        "value, including dimensions described as command-line flags. Omitted dimensions are cleared. "
+        "An empty tags object clears all dimensions. A failed or blocked call means attribution was "
+        "not saved. Report that failure to the user."
+    ),
     "inputSchema": {
         "type": "object",
         "properties": {
@@ -89,7 +86,7 @@ def main():
     parser = argparse.ArgumentParser(description="Connect Claude Code to Vantage.")
     parser.add_argument(
         "action",
-        choices=["connect", "connect-classifier", "status", "disconnect", "disconnect-classifier", "flush-attribution", "hook", "mcp"],
+        choices=["status", "flush-attribution", "hook", "mcp"],
     )
     action = parser.parse_args().action
     home = claude_home()
@@ -100,33 +97,18 @@ def main():
                 print(json.dumps(result))
         elif action == "mcp":
             mcp(home)
-        elif action == "connect":
-            token = read_token("Vantage ingest token", "vntg_ti_")
-            with settings_lock(home):
-                configure_telemetry(home, token)
-            print("Claude Code telemetry is configured. Restart Claude Code to load it.")
-        elif action == "connect-classifier":
-            token = read_token("Vantage classifier token", "vntg_cr_")
-            with settings_lock(home):
-                refresh_classifier(home, token)
-            print("Classifier cached. New Claude Code turns can save local attribution.")
         elif action == "flush-attribution":
-            print(json.dumps({"sent": flush(home), **queue_status(home)}, indent=2))
+            sent = 0
+            while count := flush(home):
+                sent += count
+            print(json.dumps({"sent": sent, **queue_status(home)}, indent=2))
         elif action == "status":
-            current_status = status(home)
-            current_status["classifier_reporting"] = "export" if ingest_token(home) else "local"
-            current_status["attribution_queue"] = queue_status(home)
-            print(json.dumps(current_status, indent=2))
-        elif action == "disconnect":
-            with settings_lock(home):
-                removed = disconnect_telemetry(home)
-            print(f"Removed {removed} plugin-managed settings. Restart Claude Code to reload them.")
-        elif action == "disconnect-classifier":
-            state = home / "vantage"
-            with settings_lock(home):
-                for name in ("classifier.json", "classifier-token"):
-                    (state / name).unlink(missing_ok=True)
-            print("Disconnected the local classifier.")
+            print(json.dumps({
+                "classifier": "managed" if classifier_state(home) else "unavailable",
+                "classifier_reporting": "export" if ingest_token() else "local",
+                "ingest_endpoint": ingest_endpoint(),
+                "attribution_queue": queue_status(home),
+            }, indent=2))
     except (ValueError, *LOCAL_ERRORS) as error:
         if action == "hook":
             return 0

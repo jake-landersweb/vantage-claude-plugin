@@ -5,15 +5,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3",
-            "args": [
-              "-E",
-              "-s",
-              "-B",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/vantage.py",
-              "hook"
-            ],
-            "timeout": 8
+            "command": "sh \"$CLAUDE_PLUGIN_ROOT/scripts/run_vantage_hook.sh\"",
+            "timeout": 8,
+            "shell": "bash"
           }
         ]
       }
@@ -23,15 +17,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3",
-            "args": [
-              "-E",
-              "-s",
-              "-B",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/vantage.py",
-              "hook"
-            ],
-            "timeout": 8
+            "command": "sh \"$CLAUDE_PLUGIN_ROOT/scripts/run_vantage_hook.sh\"",
+            "timeout": 8,
+            "shell": "bash"
           }
         ]
       }
@@ -41,15 +29,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3",
-            "args": [
-              "-E",
-              "-s",
-              "-B",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/vantage.py",
-              "hook"
-            ],
-            "timeout": 8
+            "command": "sh \"$CLAUDE_PLUGIN_ROOT/scripts/run_vantage_hook.sh\"",
+            "timeout": 8,
+            "shell": "bash"
           }
         ]
       }

@@ -1,22 +1,45 @@
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
 import subprocess
+import time
 
-from attribution_sender import ingest_token, queue_turn, start_sender
-from configuration import SetupError, classifier_state, digest, private_dir, refresh_classifier, settings_lock
+from attribution_sender import RECEIPT_LIFETIME, ingest_token, queue_turn, start_sender
+from configuration import (
+    SetupError,
+    classifier_state,
+    digest,
+    private_dir,
+    refresh_classifier,
+    settings_lock,
+    write_private_text,
+)
 
 
 REFERENCE = re.compile(r"[A-Za-z0-9._-]{1,128}", re.ASCII)
 TAG_KEY = re.compile(r"[a-z][a-z0-9_.-]{0,63}", re.ASCII)
+
+GIT_OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}", re.ASCII)
+TICKET = re.compile(r"(?<![A-Za-z0-9])[A-Z][A-Z0-9]+-[0-9]+(?![A-Za-z0-9])", re.ASCII)
+GIT_ENV_OVERRIDES = {
+    "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_IMPLICIT_WORK_TREE", "GIT_SHALLOW_FILE",
+    "GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS", "GIT_GRAFT_FILE",
+}
 
 
 def git(cwd, *arguments):
     try:
         result = subprocess.run(
             ["git", "-C", str(cwd), *arguments],
+            env={
+                key: value for key, value in os.environ.items()
+                if key not in GIT_ENV_OVERRIDES and not key.startswith("GIT_CONFIG")
+            },
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
@@ -29,13 +52,33 @@ def git(cwd, *arguments):
 
 
 def git_observation(cwd):
-    root = git(cwd, "rev-parse", "--show-toplevel")
-    if not root:
+    layout = git(cwd, "rev-parse", "--path-format=absolute", "--show-toplevel",
+                 "--git-dir", "--git-common-dir").splitlines()
+    if len(layout) != 3:
         return digest(str(cwd)), {}
-    branch = git(cwd, "symbolic-ref", "--quiet", "--short", "HEAD")
-    commit = git(cwd, "rev-parse", "--verify", "HEAD")
-    scope = digest(f"{root}\0{branch or commit}")
-    return scope, {"repository": Path(root).name, "branch": branch or None, "commit": commit or None}
+    root, git_dir, common_dir = map(Path, layout)
+    repository = root.name
+    if git_dir != common_dir:
+        repository = common_dir.parent.name if common_dir.name == ".git" else common_dir.stem
+
+    branch = git(cwd, "symbolic-ref", "--quiet", "HEAD").removeprefix("refs/heads/")
+    commit = git(cwd, "rev-parse", "--quiet", "--verify", "HEAD^{commit}")
+    if not GIT_OID.fullmatch(commit):
+        commit = ""
+    default_ref = git(cwd, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+    if default_ref.startswith("refs/remotes/origin/"):
+        default_ref = default_ref.removeprefix("refs/remotes/")
+    else:
+        default_ref = ""
+    tickets = set(TICKET.findall(branch))
+    scope = digest(f"{git_dir}\0{branch or commit}")
+    return scope, {
+        "repository": repository,
+        "branch": branch or None,
+        "commit": commit or None,
+        "default_ref": default_ref or None,
+        "ticket": tickets.pop() if len(tickets) == 1 else None,
+    }
 
 
 @contextmanager
@@ -46,7 +89,7 @@ def connect(home):
     # Keep the original column name so existing databases can store the Claude prompt ID.
     connection = sqlite3.connect(str(path), timeout=3)
     try:
-        connection.execute("""
+        connection.executescript("""
             CREATE TABLE IF NOT EXISTS turns (
                 session_id TEXT PRIMARY KEY,
                 turn_id TEXT NOT NULL,
@@ -54,7 +97,15 @@ def connect(home):
                 classifier TEXT NOT NULL,
                 observation TEXT NOT NULL,
                 tags TEXT
-            )
+            );
+            CREATE TABLE IF NOT EXISTS previous_turns (
+                session_id TEXT NOT NULL,
+                turn_id TEXT NOT NULL,
+                observation TEXT NOT NULL,
+                tags TEXT,
+                superseded_at INTEGER NOT NULL,
+                PRIMARY KEY (session_id, turn_id)
+            );
         """)
         with connection:
             yield connection
@@ -68,10 +119,8 @@ def classifier_revision(state):
 
 def begin_turn(home, session_id, prompt_id, cwd):
     state = classifier_state(home)
-    if not state:
-        return None
     scope, observation = git_observation(cwd)
-    classifier = classifier_revision(state)
+    classifier = classifier_revision(state) if state else ""
     with connect(home) as connection:
         connection.execute("BEGIN IMMEDIATE")
         previous = connection.execute(
@@ -79,6 +128,17 @@ def begin_turn(home, session_id, prompt_id, cwd):
             (session_id, scope, classifier),
         ).fetchone()
         inherited = previous[0] if previous else None
+        # Preserve the previous turn if its Stop arrives after another prompt.
+        now = int(time.time())
+        connection.execute("DELETE FROM previous_turns WHERE superseded_at < ?", (now - RECEIPT_LIFETIME,))
+        connection.execute(
+            """
+            INSERT OR REPLACE INTO previous_turns
+            SELECT session_id, turn_id, observation, tags, ? FROM turns
+            WHERE session_id = ? AND turn_id != ?
+            """,
+            (now, session_id, prompt_id),
+        )
         connection.execute(
             """
             INSERT INTO turns (session_id, turn_id, scope, classifier, observation, tags)
@@ -92,7 +152,7 @@ def begin_turn(home, session_id, prompt_id, cwd):
             """,
             (session_id, prompt_id, scope, classifier, json.dumps(observation), inherited),
         )
-    return prompt_id, inherited
+    return state, inherited
 
 
 def set_turn_attribution(home, session_id, prompt_id, tags):
@@ -105,35 +165,42 @@ def set_turn_attribution(home, session_id, prompt_id, tags):
     for key, value in tags.items():
         if not isinstance(key, str) or not TAG_KEY.fullmatch(key):
             raise SetupError("A tag key must begin with a lowercase letter.")
-        if not isinstance(value, str) or not 0 < len(value) <= 120 or not value.isprintable():
+        if (
+            not isinstance(value, str) or not 1 <= len(value) <= 512
+            or any(ord(character) < 32 or ord(character) == 127 for character in value)
+        ):
             raise SetupError("Use a short, single-line string for each tag value.")
-    state = classifier_state(home)
-    if not state:
-        raise SetupError("Connect a Vantage classifier before saving attribution.")
     with connect(home) as connection:
+        # A classifier refresh affects subsequent turns. The current turn's
+        # session and prompt IDs determine whether its attribution can be saved.
         updated = connection.execute(
-            "UPDATE turns SET tags = ? WHERE session_id = ? AND turn_id = ? AND classifier = ?",
-            (json.dumps(tags, sort_keys=True), session_id, prompt_id, classifier_revision(state)),
+            "UPDATE turns SET tags = ? WHERE session_id = ? AND turn_id = ? AND classifier != ''",
+            (json.dumps(tags, sort_keys=True), session_id, prompt_id),
         ).rowcount
     if updated != 1:
-        raise SetupError("This reference is no longer current. Use the latest Vantage hook context.")
+        raise SetupError("This reference is no longer current or has no classifier. Use the latest Vantage hook context.")
 
 
 def enqueue_completed_turn(home, session_id, prompt_id):
-    token = ingest_token(home)
+    token = ingest_token()
     if not token or not (home / "vantage" / "turns.sqlite3").is_file():
-        return
-    state = classifier_state(home)
-    if not state:
         return
     with connect(home) as connection:
         turn = connection.execute(
-            "SELECT observation, tags FROM turns WHERE session_id = ? AND turn_id = ? AND classifier = ?",
-            (session_id, prompt_id, classifier_revision(state)),
+            """
+            SELECT observation, tags FROM turns WHERE session_id = ? AND turn_id = ?
+            UNION ALL
+            SELECT observation, tags FROM previous_turns WHERE session_id = ? AND turn_id = ?
+            LIMIT 1
+            """,
+            (session_id, prompt_id, session_id, prompt_id),
         ).fetchone()
-    if turn:
-        observation, tags = turn
-        queue_turn(home, token, session_id, prompt_id, json.loads(observation), json.loads(tags or "{}"))
+        if turn:
+            observation, tags = turn
+            queue_turn(home, token, session_id, prompt_id, json.loads(observation), json.loads(tags or "{}"))
+            connection.execute(
+                "DELETE FROM previous_turns WHERE session_id = ? AND turn_id = ?", (session_id, prompt_id)
+            )
     start_sender(home)
 
 
@@ -160,17 +227,29 @@ def hook(home, payload):
     cwd = payload.get("cwd")
     if not isinstance(cwd, str) or not Path(cwd).is_absolute():
         return None
-    turn = begin_turn(home, session_id, prompt_id, Path(cwd))
-    if not turn:
+    state, inherited = begin_turn(home, session_id, prompt_id, Path(cwd))
+    if not state or os.environ.get("VANTAGE_MCP_UNAVAILABLE") == "1":
         return None
-    _, inherited = turn
+
     reference = {"session_id": session_id, "prompt_id": prompt_id}
-    path = home / "vantage" / "classifier.json"
     context = (
         f"Vantage local turn reference: {json.dumps(reference)}. "
-        f"Classifier: read the markdown field in {json.dumps(str(path))}. "
-        "Use the Vantage session attribution skill and set_turn_attribution tool."
+        "Handle routine attribution silently without mentioning it in progress updates or the final reply. "
+        "Never include prompts, summaries, source code, tool output, credentials, personal data, or local file paths in tags. "
     )
     if inherited is not None:
-        context += f" Current tags: {inherited}. Reuse them unless the task changes."
+        context += (
+            f"Current attribution: {inherited}. Reuse it without reading the classifier or calling the tool "
+            "unless the task or attribution changed. If it changed, "
+        )
+    else:
+        context += "For this turn, "
+    markdown = state["markdown"]
+    path = private_dir(home) / f"classifier-{digest(markdown)}.md"
+    if not path.is_file():
+        write_private_text(path, markdown)
+    context += (
+        f"read the classifier document at {json.dumps(str(path))} in full, "
+        "then call the Vantage set_turn_attribution tool using the reference above."
+    )
     return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}}
