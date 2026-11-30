@@ -1,19 +1,21 @@
 from contextlib import contextmanager
-import getpass
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
-import sys
 import tempfile
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit, urlunsplit
 
 
-INGEST = "https://ingest.vantage.sh"
-CLASSIFIER = "https://api.vantage.sh/plugins/classifier"
+DEFAULT_INGEST_ENDPOINT = "https://ingest.vantage.sh/v1/logs"
+DEFAULT_CLASSIFIER_ENDPOINT = "https://api.vantage.sh/plugins/classifier"
+INGEST_ENDPOINT_ENV = "VANTAGE_CLAUDE_INGEST_ENDPOINT"
+CLASSIFIER_ENDPOINT_ENV = "VANTAGE_CLASSIFIER_ENDPOINT"
 CLASSIFIER_TOKEN_ENV = "VANTAGE_CLASSIFIER_TOKEN"
 MAX_DOCUMENT_BYTES = 256 * 1024
 SAFE_TOKEN = re.compile(r"[A-Za-z0-9._-]{16,2048}", re.ASCII)
@@ -97,13 +99,34 @@ def token_ok(token, prefix):
     return isinstance(token, str) and token.startswith(prefix) and SAFE_TOKEN.fullmatch(token)
 
 
-def read_token(label, prefix):
-    if not sys.stdin.isatty():
-        raise SetupError("Run setup in an interactive terminal to enter the token privately.")
-    token = getpass.getpass(f"{label}: ").strip()
-    if not token_ok(token, prefix):
-        raise SetupError(f"Expected a Vantage token starting with {prefix}.")
-    return token
+def endpoint(variable, default):
+    value = os.environ.get(variable, default)
+    try:
+        if any(character.isspace() for character in value) or "\\" in value:
+            raise ValueError
+        parsed = urlsplit(value)
+        if not parsed.hostname or parsed.username is not None or parsed.password is not None or parsed.fragment:
+            raise ValueError
+        if parsed.port == 0:
+            raise ValueError
+        if parsed.scheme == "https" or (
+            parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+        ):
+            return value
+    except ValueError:
+        pass
+    raise SetupError(f"{variable} must be an HTTPS or loopback HTTP URL without user credentials.")
+
+
+def ingest_endpoint():
+    url = urlsplit(endpoint(INGEST_ENDPOINT_ENV, DEFAULT_INGEST_ENDPOINT))
+    if url.path in ("", "/"):
+        url = url._replace(path="/v1/logs")
+    return urlunsplit(url)
+
+
+def classifier_endpoint():
+    return endpoint(CLASSIFIER_ENDPOINT_ENV, DEFAULT_CLASSIFIER_ENDPOINT)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -124,158 +147,49 @@ def get_json(url, token):
     except urllib.error.HTTPError as error:
         error.close()
         raise VantageHTTPError(error.code) from None
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, http.client.HTTPException) as error:
         raise SetupError("Could not read the Vantage response.") from error
     if not isinstance(result, dict):
         raise SetupError("Vantage returned an unexpected response.")
     return result
 
 
-def telemetry_env(token):
-    return {
-        "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
-        "OTEL_LOGS_EXPORTER": "otlp",
-        "OTEL_METRICS_EXPORTER": "none",
-        "OTEL_TRACES_EXPORTER": "none",
-        "ENABLE_BETA_TRACING_DETAILED": "0",
-        "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL": "http/protobuf",
-        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": f"{INGEST}/v1/logs",
-        "OTEL_EXPORTER_OTLP_LOGS_HEADERS": f"authorization=Bearer {token}",
-        "OTEL_LOG_USER_PROMPTS": "0",
-        "OTEL_LOG_TOOL_DETAILS": "0",
-        "OTEL_LOG_TOOL_CONTENT": "0",
-        "OTEL_LOG_RAW_API_BODIES": "0",
-        "OTEL_LOG_ASSISTANT_RESPONSES": "0",
-    }
+def classifier_token():
+    return os.environ.get(CLASSIFIER_TOKEN_ENV, "").strip()
 
 
-def settings_and_env(home):
-    path = home / "settings.json"
-    if path.is_symlink():
-        raise SetupError("settings.json is a symlink. Configure its target directly.")
-    settings = read_json(path)
-    env = settings.get("env", {})
-    if not isinstance(env, dict):
-        raise SetupError("The env field in settings.json must be a JSON object.")
-    return path, settings, env.copy()
-
-
-def owns(ownership, key, value):
-    fingerprints = ownership.get(key)
-    return (
-        isinstance(value, str)
-        and isinstance(fingerprints, list)
-        and digest(value) in fingerprints
-    )
-
-
-def configure_telemetry(home, token):
-    if not token_ok(token, "vntg_ti_"):
-        raise SetupError("Expected a Vantage ingest token.")
-    receipt = private_dir(home) / "managed-settings.json"
-    ownership = read_json(receipt)
-    path, settings, current_env = settings_and_env(home)
-    desired = telemetry_env(token)
-    inherited_endpoint = current_env.get("OTEL_EXPORTER_OTLP_ENDPOINT")
-    if inherited_endpoint is not None and inherited_endpoint not in (INGEST, f"{INGEST}/v1/logs"):
-        raise SetupError("Settings already specify another OpenTelemetry destination.")
-    previous_header = current_env.get("OTEL_EXPORTER_OTLP_HEADERS")
-    if previous_header and previous_header != desired["OTEL_EXPORTER_OTLP_LOGS_HEADERS"]:
-        raise SetupError("Settings already specify shared OpenTelemetry headers.")
-    conflicts = [
-        key for key, value in desired.items()
-        if key in current_env and current_env[key] != value and not owns(ownership, key, current_env[key])
-    ]
-    if conflicts:
-        raise SetupError("Review the existing settings before connecting: " + ", ".join(conflicts) + ".")
-    verified = get_json(f"{INGEST}/v1/token/validate", token)
-    if verified.get("ok") is not True or verified.get("provider") != "claude_code":
-        raise SetupError("Use an ingest token created for the Claude OpenTelemetry feed.")
-
-    managed = {}
-    recovery = {}
-    for key, value in desired.items():
-        previous = current_env.get(key)
-        if key not in current_env or owns(ownership, key, previous):
-            managed[key] = [digest(value)]
-            recovery[key] = managed[key].copy()
-            if previous is not None and previous != value:
-                recovery[key].append(digest(previous))
-    if any(current_env.get(key) != value for key, value in desired.items()):
-        write_json(receipt, recovery)
-        settings["env"] = current_env | desired
-        write_json(path, settings)
-    write_json(receipt, managed)
-
-
-def disconnect_telemetry(home):
-    receipt = private_dir(home) / "managed-settings.json"
-    ownership = read_json(receipt)
-    path, settings, current_env = settings_and_env(home)
-    owned = [key for key, value in current_env.items() if owns(ownership, key, value)]
-    if owned:
-        for key in owned:
-            del current_env[key]
-        settings["env"] = current_env
-        write_json(path, settings)
-    receipt.unlink(missing_ok=True)
-    return len(owned)
-
-
-def classifier_token(home):
-    configured = os.environ.get(CLASSIFIER_TOKEN_ENV)
-    if configured is not None:
-        return configured.strip()
-    try:
-        return (private_dir(home) / "classifier-token").read_text(encoding="utf-8").strip()
-    except FileNotFoundError:
-        return None
+def classifier_identity(token, destination):
+    return digest(destination + "\0" + token)
 
 
 def classifier_state(home):
-    token = classifier_token(home)
-    if not token_ok(token, "vntg_cr_"):
-        return None
-    cache = read_json(private_dir(home) / "classifier.json")
-    if cache.get("credential") != digest(token) or not isinstance(cache.get("markdown"), str):
-        return None
-    return cache
+    token = classifier_token()
+    if token_ok(token, "vntg_cr_"):
+        try:
+            cache = read_json(home / "vantage" / "classifier.json")
+            markdown = cache.get("markdown")
+            if (
+                cache.get("credential") == classifier_identity(token, classifier_endpoint())
+                and isinstance(markdown, str) and markdown.strip()
+            ):
+                return cache
+        except (SetupError, OSError):
+            pass
+    return None
 
 
-def refresh_classifier(home, token=None):
-    connecting = token is not None
-    if connecting and CLASSIFIER_TOKEN_ENV in os.environ:
-        raise SetupError(f"{CLASSIFIER_TOKEN_ENV} already configures the classifier for this session.")
-    if not connecting:
-        token = classifier_token(home)
-        if not token:
-            return
+def refresh_classifier(home):
+    token = classifier_token()
     if not token_ok(token, "vntg_cr_"):
-        raise SetupError("Expected a Vantage classifier read token.")
-    state = private_dir(home)
-    cache = state / "classifier.json"
+        return
+    cache = private_dir(home) / "classifier.json"
     try:
-        markdown = get_json(CLASSIFIER, token).get("classifier_markdown")
-    except VantageHTTPError as error:
-        if error.code == 401 and read_json(cache).get("credential") == digest(token):
-            cache.unlink(missing_ok=True)
-        raise
-    if not isinstance(markdown, str) or not markdown.strip():
-        raise SetupError("Vantage returned an empty classifier document.")
-    write_json(cache, {"credential": digest(token), "markdown": markdown})
-    if connecting:
-        write_private_text(state / "classifier-token", token + "\n")
-
-
-def status(home):
-    _, _, current_env = settings_and_env(home)
-    state = home / "vantage"
-    ownership = read_json(state / "managed-settings.json")
-    return {
-        "native_logs": current_env.get("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") == f"{INGEST}/v1/logs"
-        and current_env.get("OTEL_LOGS_EXPORTER") == "otlp"
-        and current_env.get("CLAUDE_CODE_ENABLE_TELEMETRY") == "1",
-        "managed_settings": any(owns(ownership, key, value) for key, value in current_env.items()),
-        "classifier_cached": classifier_state(home) is not None,
-        "classifier_reporting": "local",
-    }
+        destination = classifier_endpoint()
+        identity = classifier_identity(token, destination)
+        markdown = get_json(destination, token).get("classifier_markdown")
+        if not isinstance(markdown, str) or not markdown.strip():
+            raise SetupError("Vantage returned an empty classifier document.")
+    except (SetupError, OSError):
+        cache.unlink(missing_ok=True)
+        return
+    write_json(cache, {"credential": identity, "markdown": markdown})

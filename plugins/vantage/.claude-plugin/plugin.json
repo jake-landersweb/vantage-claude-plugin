@@ -11,7 +11,9 @@
   "network": {
     "hosts": [
       "api.vantage.sh",
-      "ingest.vantage.sh"
+      "ingest.vantage.sh",
+      "api.staging.vantage.sh",
+      "ingest-staging.vantage.sh"
     ]
   },
   "icon": "./.claude-plugin/icon.png"
