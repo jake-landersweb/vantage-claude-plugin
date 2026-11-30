@@ -24,6 +24,8 @@ from configuration import (
 
 
 INGEST_TOKEN_ENV = "VANTAGE_CLAUDE_INGEST_TOKEN"
+MANIFEST = Path(__file__).resolve().parents[1] / ".claude-plugin" / "plugin.json"
+VERSION = read_json(MANIFEST).get("version", "unknown")
 EVENT_NAME = "vantage.turn_attribution"
 SERVICE_NAME = "vantage-agent-hook"
 BATCH_SIZE = 32
@@ -108,7 +110,6 @@ def queue_turn(home, token, session_id, prompt_id, observation, tags):
         for key in ("repository", "branch", "commit", "default_ref", "ticket")
         if isinstance(observation.get(key), str)
     }
-    manifest = Path(__file__).resolve().parents[1] / ".claude-plugin" / "plugin.json"
     state = {
         "ended_ns": ended_ns,
         "git": [{"facts": facts}] if facts else [],
@@ -123,7 +124,7 @@ def queue_turn(home, token, session_id, prompt_id, observation, tags):
         "revision": 1,
         "state": json.dumps(state, separators=(",", ":"), sort_keys=True),
         "vantage.capture.source": "Stop",
-        "vantage.plugin.version": read_json(manifest).get("version", "unknown"),
+        "vantage.plugin.version": VERSION,
         "vantage.schema.version": "1",
     }
     with outbox(home) as connection:
@@ -164,7 +165,11 @@ def export(rows, token):
     request = urllib.request.Request(
         ingest_endpoint(),
         data=encode_logs(rows),
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": f"vantage-claude-plugin/{VERSION}",
+        },
     )
     try:
         with urllib.request.build_opener(NoRedirect()).open(request, timeout=4) as response:
