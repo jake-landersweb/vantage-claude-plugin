@@ -197,6 +197,8 @@ class SenderTest(unittest.TestCase):
         self.assertEqual(request.get_method(), "POST")
         self.assertEqual(request.get_header("Authorization"), f"Bearer {TOKEN}")
         self.assertEqual(request.get_header("Content-type"), "application/json")
+        manifest = json.loads((SCRIPTS.parent / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(request.get_header("User-agent"), f"vantage-claude-plugin/{manifest['version']}")
         resource = json.loads(request.data)["resourceLogs"][0]
         self.assertIn(sender.attribute("vantage.source", "claude_code_hook"), resource["resource"]["attributes"])
         event = resource["scopeLogs"][0]["logRecords"][0]
