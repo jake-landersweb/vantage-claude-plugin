@@ -107,9 +107,12 @@ def queue_turn(home, token, session_id, prompt_id, observation, tags):
     event_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"vantage/claude_code/turn/{session_id}/{prompt_id}"))
     facts = {
         key: observation[key]
-        for key in ("repository", "branch", "commit", "default_ref", "ticket")
+        for key in ("repository", "branch", "default_ref", "ticket")
         if isinstance(observation.get(key), str)
     }
+    commit = observation.get("commit")
+    if isinstance(commit, str):
+        facts["head"] = commit
     state = {
         "ended_ns": ended_ns,
         "git": [{"facts": facts}] if facts else [],

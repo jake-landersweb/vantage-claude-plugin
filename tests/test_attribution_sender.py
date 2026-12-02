@@ -98,7 +98,7 @@ class SenderTest(unittest.TestCase):
         self.assertEqual(state["git"], [{"facts": {"repository": "core", "branch": "main"}}])
 
     @patch("attribution.start_sender")
-    @patch("attribution.git_observation", return_value=("repo", {"branch": "main"}))
+    @patch("attribution.git_observation", return_value=("repo", {"branch": "main", "commit": "a" * 40}))
     @patch("attribution_sender.export")
     def test_stop_exports_git_context_for_a_turn_without_a_classifier(self, export, _git, _wake):
         reference = {"session_id": "session", "prompt_id": "prompt"}
@@ -111,7 +111,7 @@ class SenderTest(unittest.TestCase):
         rows, _ = export.call_args.args
         state = json.loads(json.loads(rows[0][2])["state"])
         self.assertEqual(state["tags"], {})
-        self.assertEqual(state["git"], [{"facts": {"branch": "main"}}])
+        self.assertEqual(state["git"], [{"facts": {"branch": "main", "head": "a" * 40}}])
 
     @patch("attribution_sender.export")
     def test_retries_same_events_after_backoff_and_keeps_other_credentials_separate(self, export):
