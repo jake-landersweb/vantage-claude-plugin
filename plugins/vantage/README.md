@@ -48,9 +48,9 @@ Claude Code already emits tokens and cost on native API-request events and corre
 
 ## GitHub PR attribution
 
-At `Stop`, the plugin refreshes the checkout's Git context and uses the
-developer's existing `gh` login to look up the PR for the current branch on
-github.com. A verified match adds `pull_request_id` (`owner/repo#number`) and
+At `Stop`, the plugin refreshes the checkout's Git context. For github.com
+repositories, the background sender uses the developer's existing `gh` login
+to look up the PR for that branch. A verified match adds `pull_request_id` (`owner/repo#number`) and
 `pull_request_url` to the turn. The lookup requires `gh` on the plugin's PATH
 with access to the repository. GitHub credentials stay with `gh`.
 

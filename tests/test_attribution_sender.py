@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
@@ -140,11 +141,20 @@ class SenderTest(unittest.TestCase):
                 subprocess.CompletedProcess([], 0, stdout=json.dumps(response)) for response in responses
             ]) as gh:
                 hook(self.home, {**reference, "hook_event_name": "Stop", "cwd": str(self.home)})
-            self.assertEqual(gh.call_count, 2)
-            self.assertIn("head=org:feature", gh.call_args.args[0])
-            self.assertEqual(sender.flush(self.home), 1)
+                gh.assert_not_called()
+                export.side_effect = sender.ExportUnavailable()
+                self.assertEqual(sender.flush(self.home), 0)
+                self.assertEqual(gh.call_count, 2)
+                self.assertIn("head=org:feature", gh.call_args.args[0])
+                export.side_effect = None
+                with patch("attribution_sender.time.time", return_value=time.time() + 60):
+                    self.assertEqual(sender.flush(self.home), 1)
+                self.assertEqual(gh.call_count, 2)
         rows, _ = export.call_args.args
-        state = json.loads(json.loads(rows[0][2])["state"])
+        self.assertEqual(export.call_args_list[0], export.call_args_list[1])
+        payload = json.loads(rows[0][2])
+        self.assertNotIn("pending_github_pr", payload)
+        state = json.loads(payload["state"])
         self.assertEqual(state["tags"], {
             "pull_request_id": "org/core#7",
             "pull_request_url": "https://github.com/org/core/pull/7",

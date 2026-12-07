@@ -21,6 +21,7 @@ from configuration import (
     read_json,
     token_ok,
 )
+from github import github_pr_tags
 
 
 INGEST_TOKEN_ENV = "VANTAGE_CLAUDE_INGEST_TOKEN"
@@ -130,6 +131,8 @@ def queue_turn(home, token, session_id, prompt_id, observation, tags):
         "vantage.plugin.version": VERSION,
         "vantage.schema.version": "1",
     }
+    if facts.get("branch") and facts.get("repository", "").startswith("github.com/"):
+        payload["pending_github_pr"] = True
     with outbox(home) as connection:
         connection.execute(
             "INSERT OR IGNORE INTO events (event_id, credential, timestamp_ns, payload) VALUES (?, ?, ?, ?)",
@@ -209,6 +212,28 @@ def export(rows, token):
         raise ExportRejected()
 
 
+def resolve_github_prs(connection, rows):
+    lookups = {}
+    updates = []
+    for index, (event_id, timestamp, data) in enumerate(rows):
+        payload = json.loads(data)
+        if not payload.pop("pending_github_pr", False):
+            continue
+        state = json.loads(payload["state"])
+        facts = state["git"][-1]["facts"]
+        key = (facts["repository"], facts["branch"], facts.get("head"))
+        if key not in lookups:
+            lookups[key] = github_pr_tags(*key)
+        state["tags"].update(lookups[key])
+        payload["state"] = json.dumps(state, separators=(",", ":"), sort_keys=True)
+        data = json.dumps(payload, separators=(",", ":"))
+        rows[index] = (event_id, timestamp, data)
+        updates.append((data, event_id))
+    if updates:
+        with connection:
+            connection.executemany("UPDATE events SET payload = ? WHERE event_id = ?", updates)
+
+
 def flush(home):
     token = ingest_token()
     if not token:
@@ -234,6 +259,7 @@ def flush(home):
             ).fetchall()
             if not rows:
                 return 0
+            resolve_github_prs(connection, rows)
             try:
                 export(rows, token)
             except ExportUnavailable as error:
