@@ -127,7 +127,10 @@ class SenderTest(unittest.TestCase):
         }
         responses = [
             {"fork": False, "full_name": "org/core", "parent": None},
-            [{"number": 7, "repo": "org/core", "ref": "feature", "sha": "b" * 40, "state": "open"}],
+            [{
+                "number": 7, "repo": "org/core", "ref": "feature", "sha": "b" * 40,
+                "state": "open", "created_at": "2026-11-04T10:00:00Z",
+            }],
         ]
         with self.managed(), patch(
             "attribution.git", side_effect=lambda cwd, *args: replies.get(args, "")
@@ -158,6 +161,8 @@ class SenderTest(unittest.TestCase):
         self.assertEqual(state["tags"], {
             "pull_request_id": "org/core#7",
             "pull_request_url": "https://github.com/org/core/pull/7",
+            "pull_request_provider": "github",
+            "pull_request_opened_at": "2026-11-04T10:00:00Z",
         })
         facts = state["git"][0]["facts"]
         self.assertEqual(facts["repository"], "github.com/org/core")

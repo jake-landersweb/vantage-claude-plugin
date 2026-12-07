@@ -50,8 +50,9 @@ Claude Code already emits tokens and cost on native API-request events and corre
 
 At `Stop`, the plugin refreshes the checkout's Git context. For github.com
 repositories, the background sender uses the developer's existing `gh` login
-to look up the PR for that branch. A verified match adds `pull_request_id` (`owner/repo#number`) and
-`pull_request_url` to the turn. The lookup requires `gh` on the plugin's PATH
-with access to the repository. GitHub credentials stay with `gh`.
+to look up the PR for that branch. A verified match adds the PR ID
+(`owner/repo#number`), URL, provider (`github`), and opening time from GitHub.
+The lookup requires `gh` on the plugin's PATH with access to the repository.
+GitHub credentials stay with `gh`.
 
 The Claude Code and Codex implementations use their own events and payloads. Both use a durable outbox, a detached sender, stable event IDs for deduplication, interpreter fallback, injected instructions, matching tag validation, and privacy instructions.

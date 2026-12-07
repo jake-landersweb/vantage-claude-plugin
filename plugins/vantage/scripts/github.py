@@ -51,7 +51,7 @@ def github_pr_tags(repository, branch, head):
         "-f", f"head={source.split('/')[0]}:{branch}",
         "-f", "state=all",
         "-f", "per_page=100",
-        "--jq", "map({number, state, repo: .head.repo.full_name, ref: .head.ref, sha: .head.sha})",
+        "--jq", "map({number, state, created_at, repo: .head.repo.full_name, ref: .head.ref, sha: .head.sha})",
     )
     if not isinstance(candidates, list) or len(candidates) >= 100:
         return {}
@@ -67,7 +67,12 @@ def github_pr_tags(repository, branch, head):
     number = matches[0].get("number")
     if type(number) is not int or number <= 0:
         return {}
-    return {
+    tags = {
         "pull_request_id": f"{base}#{number}",
         "pull_request_url": f"https://github.com/{base}/pull/{number}",
+        "pull_request_provider": "github",
     }
+    opened_at = matches[0].get("created_at")
+    if isinstance(opened_at, str) and opened_at:
+        tags["pull_request_opened_at"] = opened_at
+    return tags
