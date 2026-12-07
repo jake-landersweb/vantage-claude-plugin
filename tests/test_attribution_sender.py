@@ -1,7 +1,6 @@
 from email.message import Message
 import json
 import os
-import subprocess
 from pathlib import Path
 import subprocess
 import sys
@@ -113,7 +112,6 @@ class SenderTest(unittest.TestCase):
         state = json.loads(json.loads(rows[0][2])["state"])
         self.assertEqual(state["tags"], {})
         self.assertEqual(state["git"], [{"facts": {"branch": "main", "head": "a" * 40}}])
-
 
     @patch("attribution.start_sender")
     @patch("attribution_sender.export")
