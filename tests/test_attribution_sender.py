@@ -129,7 +129,7 @@ class SenderTest(unittest.TestCase):
             {"fork": False, "full_name": "org/core", "parent": None},
             [{
                 "number": 7, "repo": "org/core", "ref": "feature", "sha": "b" * 40,
-                "state": "open", "created_at": "2026-11-04T10:00:00Z",
+                "state": "open", "created_at": "2026-11-04T10:00:00Z", "title": "Fix attribution lookup",
             }],
         ]
         with self.managed(), patch(
@@ -149,6 +149,7 @@ class SenderTest(unittest.TestCase):
                 self.assertEqual(sender.flush(self.home), 0)
                 self.assertEqual(gh.call_count, 2)
                 self.assertIn("head=org:feature", gh.call_args.args[0])
+                self.assertIn("title", gh.call_args.args[0][-1])
                 export.side_effect = None
                 with patch("attribution_sender.time.time", return_value=time.time() + 60):
                     self.assertEqual(sender.flush(self.home), 1)
@@ -163,6 +164,7 @@ class SenderTest(unittest.TestCase):
             "pull_request_url": "https://github.com/org/core/pull/7",
             "pull_request_provider": "github",
             "pull_request_opened_at": "2026-11-04T10:00:00Z",
+            "pull_request_title": "Fix attribution lookup",
         })
         facts = state["git"][0]["facts"]
         self.assertEqual(facts["repository"], "github.com/org/core")
