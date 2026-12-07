@@ -57,7 +57,7 @@ GITHUB_PR_TIMEOUT = 1.5
 
 
 def github_pr_tags(repository, branch, head):
-    if os.environ.get("VANTAGE_GITHUB_PR_ATTRIBUTION") != "1" or not branch:
+    if not branch:
         return {}
     if not repository or not repository.startswith("github.com/"):
         return {}
@@ -163,7 +163,7 @@ def git_observation(cwd):
         "default_ref": default_ref or None,
         "ticket": tickets.pop() if len(tickets) == 1 else None,
     }
-    if branch and os.environ.get("VANTAGE_GITHUB_PR_ATTRIBUTION") == "1":
+    if branch:
         repository = github_repository(cwd)
         if repository:
             observation["repository"] = repository
@@ -270,7 +270,7 @@ def set_turn_attribution(home, session_id, prompt_id, tags):
         raise SetupError("This reference is no longer current or has no classifier. Use the latest Vantage hook context.")
 
 
-def enqueue_completed_turn(home, session_id, prompt_id):
+def enqueue_completed_turn(home, session_id, prompt_id, cwd):
     token = ingest_token()
     if not token or not (home / "vantage" / "turns.sqlite3").is_file():
         return
@@ -287,6 +287,9 @@ def enqueue_completed_turn(home, session_id, prompt_id):
     if turn:
         observation, tags = turn
         facts = json.loads(observation)
+        if isinstance(cwd, str) and Path(cwd).is_absolute():
+            _, latest_facts = git_observation(Path(cwd))
+            facts = latest_facts or facts
         github_tags = github_pr_tags(facts.get("repository"), facts.get("branch"), facts.get("commit"))
         queue_turn(
             home, token, session_id, prompt_id, facts, {**json.loads(tags or "{}"), **github_tags},
@@ -314,7 +317,7 @@ def hook(home, payload):
     if not isinstance(prompt_id, str) or not REFERENCE.fullmatch(prompt_id):
         return None
     if event == "Stop":
-        enqueue_completed_turn(home, session_id, prompt_id)
+        enqueue_completed_turn(home, session_id, prompt_id, payload.get("cwd"))
         return None
     if event != "UserPromptSubmit":
         return None

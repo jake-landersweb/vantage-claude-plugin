@@ -48,12 +48,10 @@ Claude Code already emits tokens and cost on native API-request events and corre
 
 ## GitHub PR attribution
 
-Set `VANTAGE_GITHUB_PR_ATTRIBUTION=1` in the environment that launches the
-coding agent to enable GitHub PR attribution. For managed Claude Code settings,
-you can also add the variable to the `env` block above. The plugin uses `gh` on
-its PATH with access to the repository on github.com. On turn completion it
-attempts a short lookup using the checkout's `origin` and branch, and reports
-`pull_request_id` (`owner/repo#number`) and `pull_request_url` for a verified
-match. GitHub credentials stay with `gh`.
+At `Stop`, the plugin refreshes the checkout's Git context and uses the
+developer's existing `gh` login to look up the PR for the current branch on
+github.com. A verified match adds `pull_request_id` (`owner/repo#number`) and
+`pull_request_url` to the turn. The lookup requires `gh` on the plugin's PATH
+with access to the repository. GitHub credentials stay with `gh`.
 
 The Claude Code and Codex implementations use their own events and payloads. Both use a durable outbox, a detached sender, stable event IDs for deduplication, interpreter fallback, injected instructions, matching tag validation, and privacy instructions.

@@ -117,12 +117,12 @@ class SenderTest(unittest.TestCase):
 
     @patch("attribution.start_sender")
     @patch("attribution_sender.export")
-    def test_stop_exports_pr_attribution_without_a_classifier(self, export, _wake):
+    def test_stop_attributes_a_pr_opened_during_the_turn(self, export, _wake):
         reference = {"session_id": "session", "prompt_id": "prompt"}
         replies = {
             ("rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"):
                 f"{self.home}\n{self.home}/.git\n{self.home}/.git",
-            ("symbolic-ref", "--quiet", "HEAD"): "refs/heads/feature",
+            ("symbolic-ref", "--quiet", "HEAD"): "refs/heads/main",
             ("rev-parse", "--quiet", "--verify", "HEAD^{commit}"): "a" * 40,
             ("remote", "get-url", "origin"): "git@github.com:org/core.git",
         }
@@ -130,17 +130,20 @@ class SenderTest(unittest.TestCase):
             {"fork": False, "full_name": "org/core", "parent": None},
             [{"number": 7, "repo": "org/core", "ref": "feature", "sha": "b" * 40, "state": "open"}],
         ]
-        with self.managed(), patch.dict(os.environ, VANTAGE_GITHUB_PR_ATTRIBUTION="1"), patch(
+        with self.managed(), patch(
             "attribution.git", side_effect=lambda cwd, *args: replies.get(args, "")
         ):
             hook(self.home, {
                 **reference, "hook_event_name": "UserPromptSubmit", "cwd": str(self.home),
             })
+            replies[("symbolic-ref", "--quiet", "HEAD")] = "refs/heads/feature"
+            replies[("rev-parse", "--quiet", "--verify", "HEAD^{commit}")] = "b" * 40
             with patch("attribution.subprocess.run", side_effect=[
                 subprocess.CompletedProcess([], 0, stdout=json.dumps(response)) for response in responses
             ]) as gh:
-                hook(self.home, {**reference, "hook_event_name": "Stop"})
+                hook(self.home, {**reference, "hook_event_name": "Stop", "cwd": str(self.home)})
             self.assertEqual(gh.call_count, 2)
+            self.assertIn("head=org:feature", gh.call_args.args[0])
             self.assertEqual(sender.flush(self.home), 1)
         rows, _ = export.call_args.args
         state = json.loads(json.loads(rows[0][2])["state"])
@@ -148,8 +151,10 @@ class SenderTest(unittest.TestCase):
             "pull_request_id": "org/core#7",
             "pull_request_url": "https://github.com/org/core/pull/7",
         })
-        self.assertEqual(state["git"][0]["facts"]["repository"], "github.com/org/core")
-
+        facts = state["git"][0]["facts"]
+        self.assertEqual(facts["repository"], "github.com/org/core")
+        self.assertEqual(facts["branch"], "feature")
+        self.assertEqual(facts["head"], "b" * 40)
 
     @patch("attribution_sender.export")
     def test_retries_same_events_after_backoff_and_keeps_other_credentials_separate(self, export):
