@@ -1,6 +1,6 @@
 {
   "name": "vantage",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Connect Claude Code usage telemetry and a Vantage classifier.",
   "author": {
     "name": "Vantage"
