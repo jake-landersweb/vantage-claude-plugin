@@ -46,4 +46,12 @@ Python 3.9 or newer with SQLite is required. Hooks can use common macOS Python i
 
 Claude Code already emits tokens and cost on native API-request events and correlates them with `prompt.id`. Those request records supply the usage data for turn attribution.
 
+## GitHub PR attribution
+
+At `Stop`, the plugin refreshes the checkout's Git context. For github.com
+repositories, the background sender uses the developer's existing `gh` login
+to look up the PR for that branch. A verified match adds `pull_request_id` (`owner/repo#number`) and
+`pull_request_url` to the turn. The lookup requires `gh` on the plugin's PATH
+with access to the repository. GitHub credentials stay with `gh`.
+
 The Claude Code and Codex implementations use their own events and payloads. Both use a durable outbox, a detached sender, stable event IDs for deduplication, interpreter fallback, injected instructions, matching tag validation, and privacy instructions.

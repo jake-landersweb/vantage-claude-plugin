@@ -6,6 +6,7 @@ import re
 import sqlite3
 import subprocess
 import time
+from urllib.parse import urlsplit
 
 from attribution_sender import RECEIPT_LIFETIME, ingest_token, queue_turn, start_sender
 from configuration import (
@@ -17,6 +18,7 @@ from configuration import (
     settings_lock,
     write_private_text,
 )
+from github import GITHUB_REPOSITORY
 
 
 REFERENCE = re.compile(r"[A-Za-z0-9._-]{1,128}", re.ASCII)
@@ -51,6 +53,21 @@ def git(cwd, *arguments):
         return ""
 
 
+def github_repository(cwd):
+    remote = git(cwd, "remote", "get-url", "origin")
+    if "://" not in remote:
+        remote = re.sub(r"^([\w.-]+@)?([\w.-]+):", r"ssh://\2/", remote)
+    try:
+        url = urlsplit(remote)
+        repo = url.path.strip("/").removesuffix(".git")
+        if url.hostname == "github.com" and url.scheme in {"https", "http", "ssh", "git"}:
+            if GITHUB_REPOSITORY.fullmatch(repo):
+                return f"github.com/{repo}"
+    except ValueError:
+        pass
+    return ""
+
+
 def git_observation(cwd):
     layout = git(cwd, "rev-parse", "--path-format=absolute", "--show-toplevel",
                  "--git-dir", "--git-common-dir").splitlines()
@@ -72,13 +89,18 @@ def git_observation(cwd):
         default_ref = ""
     tickets = set(TICKET.findall(branch))
     scope = digest(f"{git_dir}\0{branch or commit}")
-    return scope, {
+    observation = {
         "repository": repository,
         "branch": branch or None,
         "commit": commit or None,
         "default_ref": default_ref or None,
         "ticket": tickets.pop() if len(tickets) == 1 else None,
     }
+    if branch:
+        repository = github_repository(cwd)
+        if repository:
+            observation["repository"] = repository
+    return scope, observation
 
 
 @contextmanager
@@ -181,7 +203,7 @@ def set_turn_attribution(home, session_id, prompt_id, tags):
         raise SetupError("This reference is no longer current or has no classifier. Use the latest Vantage hook context.")
 
 
-def enqueue_completed_turn(home, session_id, prompt_id):
+def enqueue_completed_turn(home, session_id, prompt_id, cwd):
     token = ingest_token()
     if not token or not (home / "vantage" / "turns.sqlite3").is_file():
         return
@@ -195,9 +217,14 @@ def enqueue_completed_turn(home, session_id, prompt_id):
             """,
             (session_id, prompt_id, session_id, prompt_id),
         ).fetchone()
-        if turn:
-            observation, tags = turn
-            queue_turn(home, token, session_id, prompt_id, json.loads(observation), json.loads(tags or "{}"))
+    if turn:
+        observation, tags = turn
+        facts = json.loads(observation)
+        if isinstance(cwd, str) and Path(cwd).is_absolute():
+            _, latest_facts = git_observation(Path(cwd))
+            facts = latest_facts or facts
+        queue_turn(home, token, session_id, prompt_id, facts, json.loads(tags or "{}"))
+        with connect(home) as connection:
             connection.execute(
                 "DELETE FROM previous_turns WHERE session_id = ? AND turn_id = ?", (session_id, prompt_id)
             )
@@ -220,7 +247,7 @@ def hook(home, payload):
     if not isinstance(prompt_id, str) or not REFERENCE.fullmatch(prompt_id):
         return None
     if event == "Stop":
-        enqueue_completed_turn(home, session_id, prompt_id)
+        enqueue_completed_turn(home, session_id, prompt_id, payload.get("cwd"))
         return None
     if event != "UserPromptSubmit":
         return None
