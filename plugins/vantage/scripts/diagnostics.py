@@ -10,6 +10,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit, urlunsplit
 
+from background import start_background
 from configuration import (
     NoRedirect,
     SetupError,
@@ -27,6 +28,7 @@ SERVICE_NAME = "vantage-claude-plugin"
 EVENT_NAME = "plugin.error"
 DIAGNOSTIC_PATH = "/v1/diagnostics/logs"
 THROTTLE_SECONDS = 3600
+THROTTLE_LOCK_TIMEOUT = 0.05
 REQUEST_TIMEOUT = 2
 TRANSPORT_ERRORS = (OSError, http.client.HTTPException, urllib.error.URLError, ValueError, SetupError)
 
@@ -101,7 +103,7 @@ def state_db(home):
     path = private_dir(home) / "diagnostics.sqlite3"
     if path.is_symlink():
         raise SetupError("Vantage diagnostics state must use a regular file.")
-    connection = sqlite3.connect(str(path), timeout=1)
+    connection = sqlite3.connect(str(path), timeout=THROTTLE_LOCK_TIMEOUT)
     try:
         connection.execute("""
             CREATE TABLE IF NOT EXISTS throttles (
@@ -118,36 +120,42 @@ def state_db(home):
 def should_send(home, key, now):
     try:
         with state_db(home) as connection:
-            row = connection.execute(
-                "SELECT last_sent_at FROM throttles WHERE key = ?", (key,)
-            ).fetchone()
-            if row and now - row[0] < THROTTLE_SECONDS:
-                return False
-            connection.execute(
-                "INSERT OR REPLACE INTO throttles (key, last_sent_at) VALUES (?, ?)",
-                (key, now),
+            claim = connection.execute(
+                """
+                INSERT INTO throttles (key, last_sent_at) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET last_sent_at = excluded.last_sent_at
+                WHERE throttles.last_sent_at <= ?
+                """,
+                (key, now, now - THROTTLE_SECONDS),
             )
-            return True
+            return claim.rowcount == 1
     except (SetupError, OSError, sqlite3.Error):
-        return True
+        return False
 
 
 def report_error(home, error_code, component, hook=None, http_status=None, severity="error"):
     token = os.environ.get(INGEST_TOKEN_ENV)
     if not token_ok(token, "vntg_ti_"):
         return False
+    if hook not in ("SessionStart", "UserPromptSubmit", "Stop"):
+        hook = None
     throttle_key = f"{error_code}:{component}:{hook or ''}:{http_status or ''}"
     if not should_send(home, throttle_key, time.time()):
         return False
+    payload = encode_diagnostic_log(error_code, component, hook, http_status, severity)
+    try:
+        start_background(Path(__file__).resolve(), payload.decode("utf-8"))
+    except OSError:
+        return False
+    return True
+
+
+def send_diagnostic(payload):
+    token = os.environ.get(INGEST_TOKEN_ENV)
+    if not token_ok(token, "vntg_ti_"):
+        return False
     try:
         endpoint = diagnostics_endpoint()
-        payload = encode_diagnostic_log(
-            error_code,
-            component,
-            hook=hook,
-            http_status=http_status,
-            severity=severity,
-        )
         request = urllib.request.Request(
             endpoint,
             data=payload,
@@ -162,3 +170,7 @@ def report_error(home, error_code, component, hook=None, http_status=None, sever
             return 200 <= response.status < 300
     except TRANSPORT_ERRORS:
         return False
+
+
+if __name__ == "__main__" and len(sys.argv) == 2:
+    send_diagnostic(sys.argv[1].encode("utf-8"))

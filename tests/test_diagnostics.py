@@ -1,8 +1,10 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
@@ -63,44 +65,29 @@ class DiagnosticsTest(unittest.TestCase):
             )
 
     def test_report_error_skips_without_valid_ingest_token(self):
-        with patch("diagnostics.urllib.request.build_opener") as opener:
+        with patch("diagnostics.start_background") as start:
             self.assertFalse(diagnostics.report_error(self.home, "classifier_fetch_failed", "configuration"))
-            opener.assert_not_called()
+            start.assert_not_called()
 
     def test_report_error_sends_otlp_json_and_throttles_repeats(self):
-        captured = []
-
-        def open_request(request, timeout):
-            captured.append((request, timeout))
-            return FakeResponse(200, b"{}")
-
         opener = MagicMock()
-        opener.open.side_effect = open_request
+        opener.open.return_value = FakeResponse()
+        with patch.dict(os.environ, {diagnostics.INGEST_TOKEN_ENV: TOKEN}), patch(
+            "diagnostics.urllib.request.build_opener", return_value=opener
+        ), patch("diagnostics.start_background") as start:
+            for expected in (True, False):
+                self.assertEqual(diagnostics.report_error(
+                    self.home, "classifier_fetch_failed", "configuration", hook="SessionStart", http_status=502,
+                ), expected)
+            opener.open.assert_not_called()
+            start.assert_called_once()
+            script, payload = start.call_args.args
+            self.assertEqual(script, SCRIPTS / "diagnostics.py")
+            self.assertNotIn(TOKEN, payload)
+            self.assertTrue(diagnostics.send_diagnostic(payload.encode("utf-8")))
 
-        with patch.dict(os.environ, {diagnostics.INGEST_TOKEN_ENV: TOKEN}):
-            with patch("diagnostics.urllib.request.build_opener", return_value=opener):
-                sent = diagnostics.report_error(
-                    self.home,
-                    "classifier_fetch_failed",
-                    "configuration",
-                    hook="SessionStart",
-                    http_status=502,
-                )
-                self.assertTrue(sent)
-                # Repeated identical error within throttle window is suppressed.
-                self.assertFalse(
-                    diagnostics.report_error(
-                        self.home,
-                        "classifier_fetch_failed",
-                        "configuration",
-                        hook="SessionStart",
-                        http_status=502,
-                    )
-                )
-
-        self.assertEqual(len(captured), 1)
-        request, timeout = captured[0]
-        self.assertEqual(timeout, diagnostics.REQUEST_TIMEOUT)
+        request = opener.open.call_args.args[0]
+        self.assertEqual(opener.open.call_args.kwargs["timeout"], diagnostics.REQUEST_TIMEOUT)
         self.assertEqual(request.full_url, "https://ingest.vantage.sh/v1/diagnostics/logs")
         self.assertEqual(request.get_header("Authorization"), f"Bearer {TOKEN}")
         self.assertEqual(request.get_header("Content-type"), "application/json")
@@ -125,14 +112,41 @@ class DiagnosticsTest(unittest.TestCase):
         self.assertEqual(record_attrs["vantage.hook"], {"stringValue": "SessionStart"})
         self.assertEqual(record_attrs["http.response.status_code"], {"intValue": "502"})
 
-    def test_report_error_fails_open_on_transport_error(self):
+    def test_send_diagnostic_handles_transport_error(self):
         opener = MagicMock()
         opener.open.side_effect = HTTPError(
             "https://ingest.vantage.sh/v1/diagnostics/logs", 503, "Service Unavailable", {}, None
         )
         with patch.dict(os.environ, {diagnostics.INGEST_TOKEN_ENV: TOKEN}):
             with patch("diagnostics.urllib.request.build_opener", return_value=opener):
-                self.assertFalse(diagnostics.report_error(self.home, "ingest_unavailable", "attribution_sender"))
+                self.assertFalse(diagnostics.send_diagnostic(b"{}"))
+
+    def test_concurrent_callers_claim_each_interval_once(self):
+        callers = 12
+        barrier = threading.Barrier(callers)
+
+        def claim(now):
+            barrier.wait(timeout=10)
+            return diagnostics.should_send(self.home, "same-key", now)
+
+        expires_at = 100 + diagnostics.THROTTLE_SECONDS
+        with ThreadPoolExecutor(max_workers=callers) as pool:
+            for now, expected in ((100, 1), (expires_at - 1, 0), (expires_at, 1)):
+                self.assertEqual(sum(pool.map(claim, [now] * callers)), expected)
+
+    def test_unavailable_throttle_skips_delivery(self):
+        (self.home / "vantage").touch()
+        with patch.dict(os.environ, {diagnostics.INGEST_TOKEN_ENV: TOKEN}), patch(
+            "diagnostics.start_background"
+        ) as start:
+            self.assertFalse(diagnostics.report_error(self.home, "local_state_error", "attribution"))
+            start.assert_not_called()
+
+    def test_worker_launch_failure_is_best_effort(self):
+        with patch.dict(os.environ, {diagnostics.INGEST_TOKEN_ENV: TOKEN}), patch(
+            "diagnostics.start_background", side_effect=OSError()
+        ):
+            self.assertFalse(diagnostics.report_error(self.home, "local_state_error", "attribution"))
 
     def test_refresh_classifier_reports_http_failure(self):
         with patch.dict(os.environ, {CLASSIFIER_TOKEN_ENV: CLASSIFIER_TOKEN}):
@@ -166,22 +180,25 @@ class DiagnosticsTest(unittest.TestCase):
             severity="warn",
         )
 
-    def test_flush_reports_ingest_unavailable_and_rejected(self):
-        with patch.dict(os.environ, {sender.INGEST_TOKEN_ENV: TOKEN}):
-            sender.queue_turn(
-                self.home,
-                TOKEN,
-                "session",
-                "550e8400-e29b-41d4-a716-446655440000",
-                {"repository": "core"},
-                {},
-            )
-            with patch("attribution_sender.export", side_effect=sender.ExportUnavailable(retry_after=10, http_status=429)):
-                with patch("attribution_sender.report_error") as report:
-                    self.assertEqual(sender.flush(self.home), 0)
-            report.assert_called_once_with(
-                self.home, "ingest_unavailable", "attribution_sender", http_status=429
-            )
+    def test_export_failures_commit_before_reporting(self):
+        def queue_another_turn(home, *_args, **_kwargs):
+            sender.queue_turn(home, TOKEN, "session", "next-turn", {}, {})
+
+        failures = (
+            (sender.ExportUnavailable(http_status=429), "ingest_unavailable", {"pending": 2, "rejected": 0}),
+            (sender.ExportRejected(http_status=400), "ingest_rejected", {"pending": 1, "rejected": 1}),
+        )
+        for error, code, counts in failures:
+            home = self.home / code
+            with self.subTest(code=code), patch.dict(os.environ, {sender.INGEST_TOKEN_ENV: TOKEN}):
+                sender.queue_turn(home, TOKEN, "session", "first-turn", {}, {})
+                with patch("attribution_sender.export", side_effect=error), patch(
+                    "attribution_sender.report_error",
+                    side_effect=queue_another_turn,
+                ) as report:
+                    self.assertEqual(sender.flush(home), 0)
+                report.assert_called_once_with(home, code, "attribution_sender", http_status=error.http_status)
+                self.assertEqual(sender.queue_status(home), counts)
 
 
 if __name__ == "__main__":

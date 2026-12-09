@@ -224,7 +224,7 @@ class SenderTest(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 sender.flush(self.home)
             self.assertEqual(sender.queue_status(self.home)["pending"], 1)
-            with patch("attribution_sender.subprocess.Popen") as spawn:
+            with patch("background.subprocess.Popen") as spawn:
                 hook(self.home, {"hook_event_name": "SessionStart"})
                 args, options = spawn.call_args
                 self.assertEqual(args[0][-1], "flush-attribution")

@@ -4,13 +4,12 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-import subprocess
-import sys
 import time
 import urllib.error
 import urllib.request
 import uuid
 
+from background import start_background
 from configuration import (
     DEFAULT_INGEST_ENDPOINT,
     NoRedirect,
@@ -278,27 +277,28 @@ def flush(home):
                     "INSERT OR REPLACE INTO retries VALUES (?, ?, ?)",
                     (credential, failures + 1, time.time() + wait),
                 )
-                report_error(home, "ingest_unavailable", "attribution_sender", http_status=error.http_status)
-                return 0
+                error_code, http_status = "ingest_unavailable", error.http_status
             except ExportRejected as error:
                 connection.executemany(
                     "UPDATE events SET status = 'rejected' WHERE event_id = ?",
                     [(event_id,) for event_id, _, _ in rows],
                 )
                 connection.execute("DELETE FROM retries WHERE credential = ?", (credential,))
-                report_error(home, "ingest_rejected", "attribution_sender", http_status=error.http_status)
-                return 0
+                error_code, http_status = "ingest_rejected", error.http_status
+            else:
+                connection.executemany(
+                    "UPDATE events SET status = 'sent', payload = NULL WHERE event_id = ?",
+                    [(event_id,) for event_id, _, _ in rows],
+                )
+                connection.execute("DELETE FROM retries WHERE credential = ?", (credential,))
+                connection.execute(
+                    "DELETE FROM events WHERE status = 'sent' AND timestamp_ns < ?",
+                    (time.time_ns() - RECEIPT_LIFETIME * 1_000_000_000,),
+                )
+                return len(rows)
 
-            connection.executemany(
-                "UPDATE events SET status = 'sent', payload = NULL WHERE event_id = ?",
-                [(event_id,) for event_id, _, _ in rows],
-            )
-            connection.execute("DELETE FROM retries WHERE credential = ?", (credential,))
-            connection.execute(
-                "DELETE FROM events WHERE status = 'sent' AND timestamp_ns < ?",
-                (time.time_ns() - RECEIPT_LIFETIME * 1_000_000_000,),
-            )
-            return len(rows)
+    report_error(home, error_code, "attribution_sender", http_status=http_status)
+    return 0
 
 
 def queue_status(home):
@@ -316,16 +316,8 @@ def start_sender(home):
         return
     if not ingest_token():
         return
-    options = (
-        {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
-        if os.name == "nt" else {"start_new_session": True}
-    )
-    entry = str(Path(__file__).resolve().with_name("vantage.py"))
-    subprocess.Popen(
-        [sys.executable, "-E", "-s", "-B", entry, "flush-attribution"],
+    start_background(
+        Path(__file__).resolve().with_name("vantage.py"),
+        "flush-attribution",
         env={**os.environ, "CLAUDE_CONFIG_DIR": str(home)},
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        **options,
     )
