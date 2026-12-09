@@ -172,6 +172,29 @@ class SenderTest(unittest.TestCase):
         self.assertEqual(facts["head"], "b" * 40)
 
     @patch("attribution_sender.export")
+    def test_classifier_pr_tags_take_precedence_over_github(self, export):
+        github_tags = {
+            "pull_request_id": "org/core#7",
+            "pull_request_url": "https://github.com/org/core/pull/7",
+            "pull_request_provider": "github",
+            "pull_request_title": "GitHub title",
+        }
+        facts = {"repository": "github.com/org/core", "branch": "feature"}
+        with self.managed(), patch.object(sender, "github_pr_tags", return_value=github_tags):
+            for number in (7, 8):
+                with self.subTest(number=number):
+                    classifier_tags = {
+                        "pull_request_id": f"org/core#{number}",
+                        "pull_request_title": "Classifier title",
+                    }
+                    sender.queue_turn(self.home, TOKEN, "session", str(number), facts, classifier_tags)
+                    self.assertEqual(sender.flush(self.home), 1)
+                    rows, _ = export.call_args.args
+                    state = json.loads(json.loads(rows[0][2])["state"])
+                    expected = {**github_tags, **classifier_tags} if number == 7 else classifier_tags
+                    self.assertEqual(state["tags"], expected)
+
+    @patch("attribution_sender.export")
     def test_retries_same_events_after_backoff_and_keeps_other_credentials_separate(self, export):
         sender.queue_turn(self.home, TOKEN, "session", "turn", {}, {})
         with self.managed(OTHER_TOKEN):
