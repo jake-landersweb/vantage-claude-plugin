@@ -48,6 +48,7 @@ The plugin adds the Tokenomics tag `hooks_ran=true` to completed turns. A succes
 classifier save for that same turn also sets `classifier_ran=true`, even if the
 classifier saves no tags. Inherited tags alone leave the classifier signal
 unset. The turn snapshot also carries the observed signals as diagnostic booleans.
+The updated plugin upgrades the local turn database automatically when it opens it.
 
 Claude Code already emits tokens and cost on native API-request events and correlates them with `prompt.id`. Those request records supply the usage data for turn attribution.
 

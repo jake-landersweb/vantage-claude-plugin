@@ -2,6 +2,7 @@ from email.message import Message
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -135,28 +136,51 @@ class SenderTest(unittest.TestCase):
     @patch("attribution.start_sender")
     @patch("attribution.classifier_state", return_value={"credential": "managed", "markdown": "# Classifier"})
     @patch("attribution_sender.export")
-    def test_empty_classifier_save_is_observed_with_an_existing_database(self, export, _classifier, _wake):
-        with connect(self.home) as connection:
-            connection.execute(
-                "INSERT INTO previous_turns VALUES (?, ?, ?, ?, ?)",
-                ("session", "old", "{}", json.dumps({"purpose": "development"}), int(time.time())),
-            )
+    def test_hooks_upgrade_an_existing_database_without_setup(self, export, _classifier, _wake):
+        database = self.home / "vantage" / "turns.sqlite3"
+        database.parent.mkdir()
+        legacy = sqlite3.connect(database)
+        try:
+            legacy.executescript("""
+                CREATE TABLE turns (
+                    session_id TEXT PRIMARY KEY, turn_id TEXT NOT NULL, scope TEXT NOT NULL,
+                    classifier TEXT NOT NULL, observation TEXT NOT NULL, tags TEXT
+                );
+                CREATE TABLE previous_turns (
+                    session_id TEXT NOT NULL, turn_id TEXT NOT NULL, observation TEXT NOT NULL,
+                    tags TEXT, superseded_at INTEGER NOT NULL, PRIMARY KEY (session_id, turn_id)
+                );
+            """)
+            with legacy:
+                legacy.execute(
+                    "INSERT INTO turns VALUES (?, ?, ?, ?, ?, ?)",
+                    ("active", "old-active", "repo", "revision", "{}", json.dumps({"purpose": "research"})),
+                )
+                legacy.execute(
+                    "INSERT INTO previous_turns VALUES (?, ?, ?, ?, ?)",
+                    ("session", "old", "{}", json.dumps({"purpose": "development"}), int(time.time())),
+                )
+        finally:
+            legacy.close()
 
         reference = {"session_id": "session", "prompt_id": "prompt"}
         submit = {**reference, "hook_event_name": "UserPromptSubmit", "cwd": str(self.home)}
         with self.managed():
             hook(self.home, {**reference, "prompt_id": "old", "hook_event_name": "Stop"})
+            hook(self.home, {"session_id": "active", "prompt_id": "old-active", "hook_event_name": "Stop"})
             hook(self.home, submit)
             set_turn_attribution(self.home, "session", "prompt", {})
             hook(self.home, submit)
             with patch("attribution.git_observation", return_value=("scope", {"branch": "feature"})):
                 hook(self.home, {**submit, "hook_event_name": "Stop"})
-            self.assertEqual(sender.flush(self.home), 2)
+            self.assertEqual(sender.flush(self.home), 3)
 
         rows, _ = export.call_args.args
-        old, saved = [json.loads(json.loads(row[2])["state"]) for row in rows]
+        old, old_active, saved = [json.loads(json.loads(row[2])["state"]) for row in rows]
         self.assertEqual(old["tags"], {"purpose": "development", "hooks_ran": "true"})
+        self.assertEqual(old_active["tags"], {"purpose": "research", "hooks_ran": "true"})
         self.assertNotIn("classifier_ran", old)
+        self.assertNotIn("classifier_ran", old_active)
         self.assertEqual(saved["tags"], {"hooks_ran": "true", "classifier_ran": "true"})
         self.assertIs(saved["classifier_ran"], True)
         self.assertEqual(saved["git"], [{"facts": {"branch": "feature"}}])
