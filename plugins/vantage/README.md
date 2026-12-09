@@ -53,6 +53,8 @@ repositories, the background sender uses the developer's existing `gh` login
 to look up the PR for that branch. A verified match adds the PR ID
 (`owner/repo#number`), URL, provider (`github`), and opening time from GitHub.
 The lookup requires `gh` on the plugin's PATH with access to the repository.
+Classifier PR tags take precedence. If the classifier identifies a different
+PR, the sender leaves that PR’s tags as provided by the classifier.
 GitHub credentials stay with `gh`.
 
 The Claude Code and Codex implementations use their own events and payloads. Both use a durable outbox, a detached sender, stable event IDs for deduplication, interpreter fallback, injected instructions, matching tag validation, and privacy instructions.

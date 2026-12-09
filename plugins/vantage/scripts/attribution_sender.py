@@ -224,7 +224,13 @@ def resolve_github_prs(connection, rows):
         key = (facts["repository"], facts["branch"], facts.get("head"))
         if key not in lookups:
             lookups[key] = github_pr_tags(*key)
-        state["tags"].update(lookups[key])
+        github_tags = lookups[key]
+        classifier_tags = state["tags"]
+        if not any(
+            name in classifier_tags and classifier_tags[name] != github_tags.get(name)
+            for name in ("pull_request_id", "pull_request_url", "pull_request_provider")
+        ):
+            state["tags"] = {**github_tags, **classifier_tags}
         payload["state"] = json.dumps(state, separators=(",", ":"), sort_keys=True)
         data = json.dumps(payload, separators=(",", ":"))
         rows[index] = (event_id, timestamp, data)
