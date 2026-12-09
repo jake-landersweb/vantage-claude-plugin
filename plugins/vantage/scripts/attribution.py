@@ -128,11 +128,6 @@ def connect(home):
                 superseded_at INTEGER NOT NULL,
                 PRIMARY KEY (session_id, turn_id)
             );
-            CREATE TABLE IF NOT EXISTS classifier_saves (
-                session_id TEXT NOT NULL,
-                turn_id TEXT NOT NULL,
-                PRIMARY KEY (session_id, turn_id)
-            );
         """)
         with connection:
             yield connection
@@ -151,22 +146,19 @@ def begin_turn(home, session_id, prompt_id, cwd):
     with connect(home) as connection:
         connection.execute("BEGIN IMMEDIATE")
         previous = connection.execute(
-            "SELECT tags FROM turns WHERE session_id = ? AND scope = ? AND classifier = ?",
-            (session_id, scope, classifier),
+            "SELECT turn_id, scope, classifier, observation, tags FROM turns WHERE session_id = ?",
+            (session_id,),
         ).fetchone()
-        inherited = previous[0] if previous else None
+        inherited = None
+        if previous:
+            previous_id, previous_scope, previous_classifier, previous_observation, previous_tags = previous
+            if (previous_scope, previous_classifier) == (scope, classifier):
+                inherited = previous_tags
+            if previous_id == prompt_id and json.loads(previous_observation).get("classifier_ran") is True:
+                observation = {**observation, "classifier_ran": True}
         # Preserve the previous turn if its Stop arrives after another prompt.
         now = int(time.time())
-        cutoff = now - RECEIPT_LIFETIME
-        connection.execute(
-            """
-            DELETE FROM classifier_saves WHERE (session_id, turn_id) IN (
-                SELECT session_id, turn_id FROM previous_turns WHERE superseded_at < ?
-            )
-            """,
-            (cutoff,),
-        )
-        connection.execute("DELETE FROM previous_turns WHERE superseded_at < ?", (cutoff,))
+        connection.execute("DELETE FROM previous_turns WHERE superseded_at < ?", (now - RECEIPT_LIFETIME,))
         connection.execute(
             """
             INSERT OR REPLACE INTO previous_turns
@@ -209,15 +201,18 @@ def set_turn_attribution(home, session_id, prompt_id, tags):
     with connect(home) as connection:
         # A classifier refresh affects subsequent turns. The current turn's
         # session and prompt IDs determine whether its attribution can be saved.
-        updated = connection.execute(
-            "UPDATE turns SET tags = ? WHERE session_id = ? AND turn_id = ? AND classifier != ''",
-            (json.dumps(tags, sort_keys=True), session_id, prompt_id),
-        ).rowcount
-        if updated != 1:
-            raise SetupError("This reference is no longer current or has no classifier. Use the latest Vantage hook context.")
-        connection.execute(
-            "INSERT OR IGNORE INTO classifier_saves (session_id, turn_id) VALUES (?, ?)",
+        connection.execute("BEGIN IMMEDIATE")
+        turn = connection.execute(
+            "SELECT observation FROM turns WHERE session_id = ? AND turn_id = ? AND classifier != ''",
             (session_id, prompt_id),
+        ).fetchone()
+        if not turn:
+            raise SetupError("This reference is no longer current or has no classifier. Use the latest Vantage hook context.")
+        observation = json.loads(turn[0])
+        observation["classifier_ran"] = True
+        connection.execute(
+            "UPDATE turns SET tags = ?, observation = ? WHERE session_id = ? AND turn_id = ?",
+            (json.dumps(tags, sort_keys=True), json.dumps(observation), session_id, prompt_id),
         )
 
 
@@ -228,35 +223,28 @@ def enqueue_completed_turn(home, session_id, prompt_id, cwd):
     with connect(home) as connection:
         turn = connection.execute(
             """
-            SELECT turn.observation, turn.tags, classifier_saves.turn_id IS NOT NULL
-            FROM (
-                SELECT session_id, turn_id, observation, tags FROM turns WHERE session_id = ? AND turn_id = ?
-                UNION ALL
-                SELECT session_id, turn_id, observation, tags FROM previous_turns WHERE session_id = ? AND turn_id = ?
-                LIMIT 1
-            ) AS turn
-            LEFT JOIN classifier_saves USING (session_id, turn_id)
+            SELECT observation, tags FROM turns WHERE session_id = ? AND turn_id = ?
+            UNION ALL
+            SELECT observation, tags FROM previous_turns WHERE session_id = ? AND turn_id = ?
+            LIMIT 1
             """,
             (session_id, prompt_id, session_id, prompt_id),
         ).fetchone()
     if turn:
-        observation, tags, classifier_ran = turn
+        observation, tags = turn
         facts = json.loads(observation)
+        classifier_ran = facts.pop("classifier_ran", False) is True
         if isinstance(cwd, str) and Path(cwd).is_absolute():
             _, latest_facts = git_observation(Path(cwd))
             facts = latest_facts or facts
         queue_turn(
             home, token, session_id, prompt_id, facts, json.loads(tags or "{}"),
-            classifier_ran=bool(classifier_ran),
+            classifier_ran=classifier_ran,
         )
         with connect(home) as connection:
-            removed = connection.execute(
+            connection.execute(
                 "DELETE FROM previous_turns WHERE session_id = ? AND turn_id = ?", (session_id, prompt_id)
-            ).rowcount
-            if removed:
-                connection.execute(
-                    "DELETE FROM classifier_saves WHERE session_id = ? AND turn_id = ?", (session_id, prompt_id)
-                )
+            )
     start_sender(home)
 
 

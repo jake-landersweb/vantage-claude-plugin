@@ -163,7 +163,8 @@ class SenderTest(unittest.TestCase):
             hook(self.home, submit)
             set_turn_attribution(self.home, "session", "prompt", {})
             hook(self.home, submit)
-            hook(self.home, {**reference, "hook_event_name": "Stop"})
+            with patch("attribution.git_observation", return_value=("scope", {"branch": "feature"})):
+                hook(self.home, {**submit, "hook_event_name": "Stop"})
             self.assertEqual(sender.flush(self.home), 2)
 
         rows, _ = export.call_args.args
@@ -172,7 +173,14 @@ class SenderTest(unittest.TestCase):
         self.assertNotIn("classifier_ran", old)
         self.assertEqual(saved["tags"], {"hooks_ran": "true", "classifier_ran": "true"})
         self.assertIs(saved["classifier_ran"], True)
+        self.assertEqual(saved["git"], [{"facts": {"branch": "feature"}}])
         self.assertEqual(saved["tag_sources"], {"hooks_ran": "plugin", "classifier_ran": "plugin"})
+        connection = sqlite3.connect(database)
+        try:
+            tables = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        finally:
+            connection.close()
+        self.assertEqual(tables, {"turns", "previous_turns"})
 
     @patch("attribution.start_sender")
     @patch("attribution_sender.export")
