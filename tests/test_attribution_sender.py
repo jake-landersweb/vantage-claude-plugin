@@ -2,6 +2,7 @@ from email.message import Message
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -15,7 +16,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "plugins" / "vantage" / "scripts
 sys.path.insert(0, str(SCRIPTS))
 
 import attribution_sender as sender
-from attribution import hook, set_turn_attribution
+from attribution import connect, hook, set_turn_attribution
 from configuration import CLASSIFIER_TOKEN_ENV, DEFAULT_INGEST_ENDPOINT, INGEST_ENDPOINT_ENV, write_json
 
 
@@ -95,8 +96,20 @@ class SenderTest(unittest.TestCase):
         self.assertNotIn("turn.id", event)
         self.assertEqual(event["agent"], "claude_code")
         state = json.loads(event["state"])
-        self.assertEqual(state["tags"], {"ticket": "EXAMPLE-123"})
+        self.assertEqual(state["tags"], {
+            "ticket": "EXAMPLE-123", "hooks_ran": "true", "classifier_ran": "true",
+        })
+        self.assertIs(state["hooks_ran"], True)
+        self.assertIs(state["classifier_ran"], True)
         self.assertEqual(state["git"], [{"facts": {"repository": "core", "branch": "main"}}])
+
+        with self.managed():
+            hook(self.home, {**payload, "prompt_id": "next-prompt"})
+            self.assertEqual(sender.flush(self.home), 1)
+        rows, _ = export.call_args.args
+        inherited = json.loads(json.loads(rows[0][2])["state"])
+        self.assertEqual(inherited["tags"], {"ticket": "EXAMPLE-123", "hooks_ran": "true"})
+        self.assertNotIn("classifier_ran", inherited)
 
     @patch("attribution.start_sender")
     @patch("attribution.git_observation", return_value=("repo", {
@@ -113,10 +126,68 @@ class SenderTest(unittest.TestCase):
             self.assertEqual(sender.flush(self.home), 1)
         rows, _ = export.call_args.args
         state = json.loads(json.loads(rows[0][2])["state"])
-        self.assertEqual(state["tags"], {"ticket_id": "ACME-1"})
+        self.assertEqual(state["tags"], {"ticket_id": "ACME-1", "hooks_ran": "true"})
+        self.assertIs(state["hooks_ran"], True)
+        self.assertNotIn("classifier_ran", state)
         self.assertEqual(state["git"], [{"facts": {
             "branch": "feature/ACME-1", "head": "a" * 40, "ticket": "ACME-1",
         }}])
+
+    @patch("attribution.start_sender")
+    @patch("attribution.classifier_state", return_value={"credential": "managed", "markdown": "# Classifier"})
+    @patch("attribution_sender.export")
+    def test_hooks_upgrade_an_existing_database_without_setup(self, export, _classifier, _wake):
+        database = self.home / "vantage" / "turns.sqlite3"
+        database.parent.mkdir()
+        legacy = sqlite3.connect(database)
+        try:
+            legacy.executescript("""
+                CREATE TABLE turns (
+                    session_id TEXT PRIMARY KEY, turn_id TEXT NOT NULL, scope TEXT NOT NULL,
+                    classifier TEXT NOT NULL, observation TEXT NOT NULL, tags TEXT
+                );
+                CREATE TABLE previous_turns (
+                    session_id TEXT NOT NULL, turn_id TEXT NOT NULL, observation TEXT NOT NULL,
+                    tags TEXT, superseded_at INTEGER NOT NULL, PRIMARY KEY (session_id, turn_id)
+                );
+            """)
+            with legacy:
+                legacy.execute(
+                    "INSERT INTO turns VALUES (?, ?, ?, ?, ?, ?)",
+                    ("active", "old-active", "repo", "revision", "{}", json.dumps({"purpose": "research"})),
+                )
+                legacy.execute(
+                    "INSERT INTO previous_turns VALUES (?, ?, ?, ?, ?)",
+                    ("session", "old", "{}", json.dumps({"purpose": "development"}), int(time.time())),
+                )
+        finally:
+            legacy.close()
+
+        reference = {"session_id": "session", "prompt_id": "prompt"}
+        submit = {**reference, "hook_event_name": "UserPromptSubmit", "cwd": str(self.home)}
+        with self.managed():
+            hook(self.home, {**reference, "prompt_id": "old", "hook_event_name": "Stop"})
+            hook(self.home, {"session_id": "active", "prompt_id": "old-active", "hook_event_name": "Stop"})
+            hook(self.home, submit)
+            set_turn_attribution(self.home, "session", "prompt", {})
+            hook(self.home, submit)
+            with patch("attribution.git_observation", return_value=("scope", {"branch": "feature"})):
+                hook(self.home, {**submit, "hook_event_name": "Stop"})
+            self.assertEqual(sender.flush(self.home), 3)
+
+        rows, _ = export.call_args.args
+        old, old_active, saved = [json.loads(json.loads(row[2])["state"]) for row in rows]
+        self.assertEqual(old["tags"], {"purpose": "development", "hooks_ran": "true"})
+        self.assertEqual(old_active["tags"], {"purpose": "research", "hooks_ran": "true"})
+        self.assertNotIn("classifier_ran", old)
+        self.assertNotIn("classifier_ran", old_active)
+        self.assertEqual(saved["tags"], {"hooks_ran": "true", "classifier_ran": "true"})
+        self.assertIs(saved["classifier_ran"], True)
+        self.assertEqual(saved["git"], [{"facts": {"branch": "feature"}}])
+        self.assertEqual(saved["tag_sources"], {"hooks_ran": "plugin", "classifier_ran": "plugin"})
+        with connect(self.home) as connection:
+            tables = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        self.assertEqual(tables, {"turns", "previous_turns"})
 
     @patch("attribution.start_sender")
     @patch("attribution_sender.export")
@@ -164,6 +235,7 @@ class SenderTest(unittest.TestCase):
         self.assertNotIn("pending_github_pr", payload)
         state = json.loads(payload["state"])
         self.assertEqual(state["tags"], {
+            "hooks_ran": "true",
             "pull_request_id": "org/core#7",
             "pull_request_url": "https://github.com/org/core/pull/7",
             "pull_request_provider": "github",
@@ -180,12 +252,14 @@ class SenderTest(unittest.TestCase):
         with self.managed():
             sender.queue_turn(
                 self.home, TOKEN, "session", "prompt",
-                {"branch": "feature/ACME-1", "ticket": "ACME-1"}, {"ticket_id": "ACME-2"},
+                {"branch": "feature/ACME-1", "ticket": "ACME-1"},
+                {"ticket_id": "ACME-2", "hooks_ran": "false", "classifier_ran": "true"},
             )
             self.assertEqual(sender.flush(self.home), 1)
         rows, _ = export.call_args.args
         state = json.loads(json.loads(rows[0][2])["state"])
-        self.assertEqual(state["tags"], {"ticket_id": "ACME-2"})
+        self.assertEqual(state["tags"], {"ticket_id": "ACME-2", "hooks_ran": "true"})
+        self.assertNotIn("classifier_ran", state)
 
     @patch("attribution_sender.export")
     def test_classifier_pr_tags_take_precedence_over_github(self, export):
@@ -208,7 +282,7 @@ class SenderTest(unittest.TestCase):
                     rows, _ = export.call_args.args
                     state = json.loads(json.loads(rows[0][2])["state"])
                     expected = {**github_tags, **classifier_tags} if number == 7 else classifier_tags
-                    self.assertEqual(state["tags"], expected)
+                    self.assertEqual(state["tags"], {**expected, "hooks_ran": "true"})
 
     @patch("attribution_sender.export")
     def test_retries_same_events_after_backoff_and_keeps_other_credentials_separate(self, export):

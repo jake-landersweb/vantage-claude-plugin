@@ -103,7 +103,7 @@ def sender_lock(home):
         connection.close()
 
 
-def queue_turn(home, token, session_id, prompt_id, observation, tags):
+def queue_turn(home, token, session_id, prompt_id, observation, tags, *, classifier_ran=False):
     ended_ns = time.time_ns()
     event_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"vantage/claude_code/turn/{session_id}/{prompt_id}"))
     facts = {
@@ -115,10 +115,16 @@ def queue_turn(home, token, session_id, prompt_id, observation, tags):
     if isinstance(commit, str):
         facts["head"] = commit
     git_tags = {"ticket_id": facts["ticket"]} if facts.get("ticket") else {}
+    classifier_tags = {name: value for name, value in tags.items() if name not in ("hooks_ran", "classifier_ran")}
+    execution = {"hooks_ran": True}
+    if classifier_ran:
+        execution["classifier_ran"] = True
     state = {
         "ended_ns": ended_ns,
         "git": [{"facts": facts}] if facts else [],
-        "tags": {**git_tags, **tags},
+        "tags": {**git_tags, **classifier_tags, **dict.fromkeys(execution, "true")},
+        "tag_sources": dict.fromkeys(execution, "plugin"),
+        **execution,
     }
     payload = {
         "agent": "claude_code",

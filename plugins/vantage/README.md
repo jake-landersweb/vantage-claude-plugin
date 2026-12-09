@@ -44,6 +44,12 @@ Python 3.9 or newer with SQLite is required. Hooks can use common macOS Python i
 - `UserPromptSubmit` captures Git context and injects the attribution instruction. Each turn gets a fixed classifier document. A refresh applies to later turns, and Claude can reuse tags while the task, Git scope, and classifier stay the same.
 - `Stop` commits completed attribution to the outbox and launches the detached sender before Claude Code can finish the turn or exit print mode. Uploads run in the background. A later session can retry a queued record using the same event ID.
 
+The plugin adds the Tokenomics tag `hooks_ran=true` to completed turns. A successful
+classifier save for that same turn also sets `classifier_ran=true`, even if the
+classifier saves no tags. Inherited tags alone leave the classifier signal
+unset. The turn snapshot also carries the observed signals as diagnostic booleans.
+The updated plugin upgrades the local turn database automatically when it opens it.
+
 Claude Code already emits tokens and cost on native API-request events and correlates them with `prompt.id`. Those request records supply the usage data for turn attribution.
 
 ## GitHub PR attribution
