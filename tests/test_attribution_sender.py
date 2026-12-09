@@ -2,7 +2,6 @@ from email.message import Message
 import json
 import os
 from pathlib import Path
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -16,7 +15,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "plugins" / "vantage" / "scripts
 sys.path.insert(0, str(SCRIPTS))
 
 import attribution_sender as sender
-from attribution import hook, set_turn_attribution
+from attribution import connect, hook, set_turn_attribution
 from configuration import CLASSIFIER_TOKEN_ENV, DEFAULT_INGEST_ENDPOINT, INGEST_ENDPOINT_ENV, write_json
 
 
@@ -137,24 +136,11 @@ class SenderTest(unittest.TestCase):
     @patch("attribution.classifier_state", return_value={"credential": "managed", "markdown": "# Classifier"})
     @patch("attribution_sender.export")
     def test_empty_classifier_save_is_observed_with_an_existing_database(self, export, _classifier, _wake):
-        database = self.home / "vantage" / "turns.sqlite3"
-        database.parent.mkdir()
-        connection = sqlite3.connect(database)
-        try:
-            connection.executescript("""
-                CREATE TABLE turns (
-                    session_id TEXT PRIMARY KEY, turn_id TEXT NOT NULL, scope TEXT NOT NULL,
-                    classifier TEXT NOT NULL, observation TEXT NOT NULL, tags TEXT
-                );
-                CREATE TABLE previous_turns (
-                    session_id TEXT NOT NULL, turn_id TEXT NOT NULL, observation TEXT NOT NULL,
-                    tags TEXT, superseded_at INTEGER NOT NULL, PRIMARY KEY (session_id, turn_id)
-                );
-                INSERT INTO previous_turns VALUES ('session', 'old', '{}', '{"purpose":"development"}',
-                    CAST(strftime('%s', 'now') AS INTEGER));
-            """)
-        finally:
-            connection.close()
+        with connect(self.home) as connection:
+            connection.execute(
+                "INSERT INTO previous_turns VALUES (?, ?, ?, ?, ?)",
+                ("session", "old", "{}", json.dumps({"purpose": "development"}), int(time.time())),
+            )
 
         reference = {"session_id": "session", "prompt_id": "prompt"}
         submit = {**reference, "hook_event_name": "UserPromptSubmit", "cwd": str(self.home)}
@@ -175,11 +161,8 @@ class SenderTest(unittest.TestCase):
         self.assertIs(saved["classifier_ran"], True)
         self.assertEqual(saved["git"], [{"facts": {"branch": "feature"}}])
         self.assertEqual(saved["tag_sources"], {"hooks_ran": "plugin", "classifier_ran": "plugin"})
-        connection = sqlite3.connect(database)
-        try:
+        with connect(self.home) as connection:
             tables = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        finally:
-            connection.close()
         self.assertEqual(tables, {"turns", "previous_turns"})
 
     @patch("attribution.start_sender")
