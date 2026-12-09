@@ -128,6 +128,11 @@ def connect(home):
                 superseded_at INTEGER NOT NULL,
                 PRIMARY KEY (session_id, turn_id)
             );
+            CREATE TABLE IF NOT EXISTS classifier_saves (
+                session_id TEXT NOT NULL,
+                turn_id TEXT NOT NULL,
+                PRIMARY KEY (session_id, turn_id)
+            );
         """)
         with connection:
             yield connection
@@ -152,7 +157,16 @@ def begin_turn(home, session_id, prompt_id, cwd):
         inherited = previous[0] if previous else None
         # Preserve the previous turn if its Stop arrives after another prompt.
         now = int(time.time())
-        connection.execute("DELETE FROM previous_turns WHERE superseded_at < ?", (now - RECEIPT_LIFETIME,))
+        cutoff = now - RECEIPT_LIFETIME
+        connection.execute(
+            """
+            DELETE FROM classifier_saves WHERE (session_id, turn_id) IN (
+                SELECT session_id, turn_id FROM previous_turns WHERE superseded_at < ?
+            )
+            """,
+            (cutoff,),
+        )
+        connection.execute("DELETE FROM previous_turns WHERE superseded_at < ?", (cutoff,))
         connection.execute(
             """
             INSERT OR REPLACE INTO previous_turns
@@ -199,8 +213,12 @@ def set_turn_attribution(home, session_id, prompt_id, tags):
             "UPDATE turns SET tags = ? WHERE session_id = ? AND turn_id = ? AND classifier != ''",
             (json.dumps(tags, sort_keys=True), session_id, prompt_id),
         ).rowcount
-    if updated != 1:
-        raise SetupError("This reference is no longer current or has no classifier. Use the latest Vantage hook context.")
+        if updated != 1:
+            raise SetupError("This reference is no longer current or has no classifier. Use the latest Vantage hook context.")
+        connection.execute(
+            "INSERT OR IGNORE INTO classifier_saves (session_id, turn_id) VALUES (?, ?)",
+            (session_id, prompt_id),
+        )
 
 
 def enqueue_completed_turn(home, session_id, prompt_id, cwd):
@@ -210,24 +228,35 @@ def enqueue_completed_turn(home, session_id, prompt_id, cwd):
     with connect(home) as connection:
         turn = connection.execute(
             """
-            SELECT observation, tags FROM turns WHERE session_id = ? AND turn_id = ?
-            UNION ALL
-            SELECT observation, tags FROM previous_turns WHERE session_id = ? AND turn_id = ?
-            LIMIT 1
+            SELECT turn.observation, turn.tags, classifier_saves.turn_id IS NOT NULL
+            FROM (
+                SELECT session_id, turn_id, observation, tags FROM turns WHERE session_id = ? AND turn_id = ?
+                UNION ALL
+                SELECT session_id, turn_id, observation, tags FROM previous_turns WHERE session_id = ? AND turn_id = ?
+                LIMIT 1
+            ) AS turn
+            LEFT JOIN classifier_saves USING (session_id, turn_id)
             """,
             (session_id, prompt_id, session_id, prompt_id),
         ).fetchone()
     if turn:
-        observation, tags = turn
+        observation, tags, classifier_ran = turn
         facts = json.loads(observation)
         if isinstance(cwd, str) and Path(cwd).is_absolute():
             _, latest_facts = git_observation(Path(cwd))
             facts = latest_facts or facts
-        queue_turn(home, token, session_id, prompt_id, facts, json.loads(tags or "{}"))
+        queue_turn(
+            home, token, session_id, prompt_id, facts, json.loads(tags or "{}"),
+            classifier_ran=bool(classifier_ran),
+        )
         with connect(home) as connection:
-            connection.execute(
+            removed = connection.execute(
                 "DELETE FROM previous_turns WHERE session_id = ? AND turn_id = ?", (session_id, prompt_id)
-            )
+            ).rowcount
+            if removed:
+                connection.execute(
+                    "DELETE FROM classifier_saves WHERE session_id = ? AND turn_id = ?", (session_id, prompt_id)
+                )
     start_sender(home)
 
 
