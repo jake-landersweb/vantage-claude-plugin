@@ -14,7 +14,7 @@ def github_pr_tags(repository, branch, head):
         return {}
     if not repository or not repository.startswith("github.com/"):
         return {}
-    source = repository.removeprefix("github.com/")
+    source = repository[len("github.com/"):]
     if not GITHUB_REPOSITORY.fullmatch(source):
         return {}
 

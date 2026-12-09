@@ -184,7 +184,8 @@ def export(rows, token):
             body = response.read(MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as error:
         retry_after = error.headers.get("Retry-After", "")
-        error.close()
+        if error.fp is not None:
+            error.close()
         if error.code in (400, 413):
             raise ExportRejected() from None
         if retry_after.isascii() and retry_after.isdigit() and len(retry_after) <= 7:

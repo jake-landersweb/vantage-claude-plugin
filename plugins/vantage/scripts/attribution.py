@@ -59,7 +59,9 @@ def github_repository(cwd):
         remote = re.sub(r"^([\w.-]+@)?([\w.-]+):", r"ssh://\2/", remote)
     try:
         url = urlsplit(remote)
-        repo = url.path.strip("/").removesuffix(".git")
+        repo = url.path.strip("/")
+        if repo.endswith(".git"):
+            repo = repo[:-len(".git")]
         if url.hostname == "github.com" and url.scheme in {"https", "http", "ssh", "git"}:
             if GITHUB_REPOSITORY.fullmatch(repo):
                 return f"github.com/{repo}"
@@ -78,13 +80,15 @@ def git_observation(cwd):
     if git_dir != common_dir:
         repository = common_dir.parent.name if common_dir.name == ".git" else common_dir.stem
 
-    branch = git(cwd, "symbolic-ref", "--quiet", "HEAD").removeprefix("refs/heads/")
+    branch = git(cwd, "symbolic-ref", "--quiet", "HEAD")
+    if branch.startswith("refs/heads/"):
+        branch = branch[len("refs/heads/"):]
     commit = git(cwd, "rev-parse", "--quiet", "--verify", "HEAD^{commit}")
     if not GIT_OID.fullmatch(commit):
         commit = ""
     default_ref = git(cwd, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
     if default_ref.startswith("refs/remotes/origin/"):
-        default_ref = default_ref.removeprefix("refs/remotes/")
+        default_ref = default_ref[len("refs/remotes/"):]
     else:
         default_ref = ""
     tickets = set(TICKET.findall(branch))
