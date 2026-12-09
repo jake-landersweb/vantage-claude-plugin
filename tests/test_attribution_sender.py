@@ -34,6 +34,9 @@ class SenderTest(unittest.TestCase):
         os.environ.pop(sender.INGEST_TOKEN_ENV, None)
         os.environ.pop(INGEST_ENDPOINT_ENV, None)
         os.environ.pop(CLASSIFIER_TOKEN_ENV, None)
+        report = patch("attribution_sender.report_error")
+        self.report_error = report.start()
+        self.addCleanup(report.stop)
 
     def managed(self, token=TOKEN):
         return patch.dict(os.environ, {sender.INGEST_TOKEN_ENV: token})

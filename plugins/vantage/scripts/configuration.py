@@ -189,7 +189,16 @@ def refresh_classifier(home):
         markdown = get_json(destination, token).get("classifier_markdown")
         if not isinstance(markdown, str) or not markdown.strip():
             raise SetupError("Vantage returned an empty classifier document.")
-    except (SetupError, OSError):
+    except (SetupError, OSError) as error:
         cache.unlink(missing_ok=True)
+        from diagnostics import report_error
+
+        report_error(
+            home,
+            "classifier_fetch_failed",
+            "configuration",
+            hook="SessionStart",
+            http_status=error.code if isinstance(error, VantageHTTPError) else None,
+        )
         return
     write_json(cache, {"credential": identity, "markdown": markdown})

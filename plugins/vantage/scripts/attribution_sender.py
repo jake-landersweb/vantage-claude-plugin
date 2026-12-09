@@ -21,6 +21,7 @@ from configuration import (
     read_json,
     token_ok,
 )
+from diagnostics import report_error
 from github import github_pr_tags
 
 
@@ -36,12 +37,14 @@ TRANSPORT_ERRORS = (OSError, http.client.HTTPException, ValueError)
 
 
 class ExportRejected(Exception):
-    pass
+    def __init__(self, http_status=None):
+        self.http_status = http_status
 
 
 class ExportUnavailable(Exception):
-    def __init__(self, retry_after=0):
+    def __init__(self, retry_after=0, http_status=None):
         self.retry_after = retry_after
+        self.http_status = http_status
 
 
 def ingest_token():
@@ -180,16 +183,17 @@ def export(rows, token):
     try:
         with urllib.request.build_opener(NoRedirect()).open(request, timeout=4) as response:
             if response.status != 200 or response.headers.get_content_type() != "application/json":
-                raise ExportUnavailable()
+                raise ExportUnavailable(http_status=response.status)
             body = response.read(MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as error:
         retry_after = error.headers.get("Retry-After", "")
+        code = error.code
         error.close()
-        if error.code in (400, 413):
-            raise ExportRejected() from None
+        if code in (400, 413):
+            raise ExportRejected(http_status=code) from None
         if retry_after.isascii() and retry_after.isdigit() and len(retry_after) <= 7:
-            raise ExportUnavailable(int(retry_after)) from None
-        raise ExportUnavailable() from None
+            raise ExportUnavailable(int(retry_after), http_status=code) from None
+        raise ExportUnavailable(http_status=code) from None
     except TRANSPORT_ERRORS as error:
         raise ExportUnavailable() from error
     if len(body) > MAX_RESPONSE_BYTES:
@@ -274,13 +278,15 @@ def flush(home):
                     "INSERT OR REPLACE INTO retries VALUES (?, ?, ?)",
                     (credential, failures + 1, time.time() + wait),
                 )
+                report_error(home, "ingest_unavailable", "attribution_sender", http_status=error.http_status)
                 return 0
-            except ExportRejected:
+            except ExportRejected as error:
                 connection.executemany(
                     "UPDATE events SET status = 'rejected' WHERE event_id = ?",
                     [(event_id,) for event_id, _, _ in rows],
                 )
                 connection.execute("DELETE FROM retries WHERE credential = ?", (credential,))
+                report_error(home, "ingest_rejected", "attribution_sender", http_status=error.http_status)
                 return 0
 
             connection.executemany(
