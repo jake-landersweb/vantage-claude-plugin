@@ -99,9 +99,11 @@ class SenderTest(unittest.TestCase):
         self.assertEqual(state["git"], [{"facts": {"repository": "core", "branch": "main"}}])
 
     @patch("attribution.start_sender")
-    @patch("attribution.git_observation", return_value=("repo", {"branch": "main", "commit": "a" * 40}))
+    @patch("attribution.git_observation", return_value=("repo", {
+        "branch": "feature/ACME-1", "commit": "a" * 40, "ticket": "ACME-1",
+    }))
     @patch("attribution_sender.export")
-    def test_stop_exports_git_context_for_a_turn_without_a_classifier(self, export, _git, _wake):
+    def test_stop_exports_branch_ticket_without_a_classifier(self, export, _git, _wake):
         reference = {"session_id": "session", "prompt_id": "prompt"}
         with self.managed():
             self.assertIsNone(hook(self.home, {
@@ -111,8 +113,10 @@ class SenderTest(unittest.TestCase):
             self.assertEqual(sender.flush(self.home), 1)
         rows, _ = export.call_args.args
         state = json.loads(json.loads(rows[0][2])["state"])
-        self.assertEqual(state["tags"], {})
-        self.assertEqual(state["git"], [{"facts": {"branch": "main", "head": "a" * 40}}])
+        self.assertEqual(state["tags"], {"ticket_id": "ACME-1"})
+        self.assertEqual(state["git"], [{"facts": {
+            "branch": "feature/ACME-1", "head": "a" * 40, "ticket": "ACME-1",
+        }}])
 
     @patch("attribution.start_sender")
     @patch("attribution_sender.export")
@@ -170,6 +174,18 @@ class SenderTest(unittest.TestCase):
         self.assertEqual(facts["repository"], "github.com/org/core")
         self.assertEqual(facts["branch"], "feature")
         self.assertEqual(facts["head"], "b" * 40)
+
+    @patch("attribution_sender.export")
+    def test_classifier_ticket_overrides_branch_ticket(self, export):
+        with self.managed():
+            sender.queue_turn(
+                self.home, TOKEN, "session", "prompt",
+                {"branch": "feature/ACME-1", "ticket": "ACME-1"}, {"ticket_id": "ACME-2"},
+            )
+            self.assertEqual(sender.flush(self.home), 1)
+        rows, _ = export.call_args.args
+        state = json.loads(json.loads(rows[0][2])["state"])
+        self.assertEqual(state["tags"], {"ticket_id": "ACME-2"})
 
     @patch("attribution_sender.export")
     def test_classifier_pr_tags_take_precedence_over_github(self, export):
