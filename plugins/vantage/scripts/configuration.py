@@ -1,21 +1,20 @@
-from contextlib import contextmanager
 import hashlib
 import http.client
 import json
 import os
-from pathlib import Path
 import re
-import sqlite3
-import tempfile
+import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
-
 
 DEFAULT_INGEST_ENDPOINT = "https://ingest.vantage.sh/v1/logs"
 DEFAULT_CLASSIFIER_ENDPOINT = "https://api.vantage.sh/plugins/classifier"
 INGEST_ENDPOINT_ENV = "VANTAGE_CLAUDE_INGEST_ENDPOINT"
 CLASSIFIER_ENDPOINT_ENV = "VANTAGE_CLASSIFIER_ENDPOINT"
+INGEST_TOKEN_ENV = "VANTAGE_CLAUDE_INGEST_TOKEN"
 CLASSIFIER_TOKEN_ENV = "VANTAGE_CLASSIFIER_TOKEN"
 MAX_DOCUMENT_BYTES = 256 * 1024
 SAFE_TOKEN = re.compile(r"[A-Za-z0-9._-]{16,2048}", re.ASCII)
@@ -26,8 +25,9 @@ class SetupError(Exception):
 
 
 class VantageHTTPError(SetupError):
-    def __init__(self, code):
+    def __init__(self, code, reason=None):
         self.code = code
+        self.reason = reason
         super().__init__(f"Vantage returned HTTP {code}.")
 
 
@@ -46,35 +46,6 @@ def private_dir(home):
     return directory
 
 
-@contextmanager
-def settings_lock(home):
-    path = private_dir(home) / "settings-lock.sqlite3"
-    if path.is_symlink():
-        raise SetupError("The Vantage settings lock must be a regular file.")
-    connection = sqlite3.connect(str(path), timeout=2)
-    try:
-        with connection:
-            connection.execute("BEGIN IMMEDIATE")
-            yield
-    finally:
-        connection.close()
-
-
-def write_private_text(path, value):
-    if path.is_symlink():
-        raise SetupError("The settings file is a symlink. Configure its target directly.")
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".vantage-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as output:
-            output.write(value)
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temporary, path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
-
-
 def read_json(path):
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
@@ -85,10 +56,6 @@ def read_json(path):
     if not isinstance(value, dict):
         raise SetupError(f"{path.name} must contain a JSON object.")
     return value
-
-
-def write_json(path, value):
-    write_private_text(path, json.dumps(value, indent=2, ensure_ascii=False) + "\n")
 
 
 def digest(value):
@@ -112,7 +79,13 @@ def endpoint(variable, default):
         if parsed.scheme == "https" or (
             parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
         ):
-            return value
+            host = parsed.hostname.lower()
+            authority = f"[{host}]" if ":" in host else host
+            if parsed.port and parsed.port != {"https": 443, "http": 80}[parsed.scheme]:
+                authority += f":{parsed.port}"
+            if parsed.query:
+                raise ValueError
+            return urlunsplit((parsed.scheme, authority, parsed.path, "", ""))
     except ValueError:
         pass
     raise SetupError(f"{variable} must be an HTTPS or loopback HTTP URL without user credentials.")
@@ -120,8 +93,8 @@ def endpoint(variable, default):
 
 def ingest_endpoint():
     url = urlsplit(endpoint(INGEST_ENDPOINT_ENV, DEFAULT_INGEST_ENDPOINT))
-    if url.path in ("", "/"):
-        url = url._replace(path="/v1/logs")
+    path = url.path.rstrip("/")
+    url = url._replace(path=path if path.endswith("/v1/logs") else path + "/v1/logs")
     return urlunsplit(url)
 
 
@@ -134,72 +107,152 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def get_json(url, token):
-    request = urllib.request.Request(
-        url, headers={"Authorization": f"Bearer {token}", "Accept": "application/json"}
-    )
+def get_json(url, token, etag=None):
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    if etag:
+        headers["If-None-Match"] = etag
+    request = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.build_opener(NoRedirect()).open(request, timeout=4) as response:
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=2) as response:
             body = response.read(MAX_DOCUMENT_BYTES + 1)
+            etag = response.headers.get("ETag")
         if len(body) > MAX_DOCUMENT_BYTES:
             raise SetupError("Vantage returned a response that was too large.")
         result = json.loads(body)
     except urllib.error.HTTPError as error:
-        if error.fp is not None:
-            error.close()
-        raise VantageHTTPError(error.code) from None
+        try:
+            if error.code == 304:
+                return None, etag
+            reason = None
+            if error.code in (401, 403) and error.fp is not None:
+                try:
+                    detail = json.loads(error.read(4096))
+                    if isinstance(detail, dict) and detail.get("reason") in ("expired", "revoked"):
+                        reason = detail["reason"]
+                except (OSError, ValueError, http.client.HTTPException):
+                    pass
+        finally:
+            if error.fp is not None:
+                error.close()
+        raise VantageHTTPError(error.code, reason) from None
     except (OSError, ValueError, http.client.HTTPException) as error:
         raise SetupError("Could not read the Vantage response.") from error
     if not isinstance(result, dict):
         raise SetupError("Vantage returned an unexpected response.")
-    return result
+    return result, etag
 
 
-def classifier_token():
-    return os.environ.get(CLASSIFIER_TOKEN_ENV, "").strip()
+def ingest_token():
+    token = os.environ.get(INGEST_TOKEN_ENV)
+    return token if token_ok(token, "vntg_ti_") else None
 
 
-def classifier_identity(token, destination):
-    return digest(destination + "\0" + token)
+@dataclass(frozen=True)
+class Identity:
+    endpoint: str
+    token: str
+    fingerprint: str
+    account: str = ""
+    reason: str = ""
+    expires_at: str = ""
+
+    @property
+    def provisional_scope(self):
+        return "pending:" + self.fingerprint
+
+    @property
+    def scope(self):
+        if self.account:
+            return digest(self.endpoint + "\0" + self.account)
+        return self.provisional_scope
 
 
-def classifier_state(home):
-    token = classifier_token()
-    if token_ok(token, "vntg_cr_"):
-        try:
-            cache = read_json(home / "vantage" / "classifier.json")
-            markdown = cache.get("markdown")
-            if (
-                cache.get("credential") == classifier_identity(token, classifier_endpoint())
-                and isinstance(markdown, str) and markdown.strip()
-            ):
-                return cache
-        except (SetupError, OSError):
-            pass
-    return None
+def validate_token(destination, token):
+    logs_path = "/v1/logs"
+    origin = destination[: -len(logs_path)] if destination.endswith(logs_path) else destination
+    url = origin + "/v1/token/validate"
+    result, _ = get_json(url, token)
+    if not result or result.get("ok") is not True:
+        raise SetupError("Vantage could not validate the managed token.")
+    account = result.get("account")
+    if not isinstance(account, str) or not account.strip():
+        raise SetupError("Vantage did not return an account.")
+    if result.get("kind") != "organization":
+        raise VantageHTTPError(403, "requires an organization token")
+    tools = result.get("enabled_tools") or []
+    if not isinstance(tools, list):
+        raise SetupError("Vantage returned unexpected enabled tools.")
+    if "claude_code" not in tools and (tools or result.get("provider") != "claude_code"):
+        raise VantageHTTPError(403, "is disabled for Claude Code")
+    expires_at = result.get("expires_at")
+    return account, expires_at if isinstance(expires_at, str) else ""
 
 
-def refresh_classifier(home):
-    token = classifier_token()
-    if not token_ok(token, "vntg_cr_"):
-        return
-    cache = private_dir(home) / "classifier.json"
+def report_classifier_failure(home, hook, error):
+    from diagnostics import report_error
+
+    report_error(
+        home,
+        "classifier_fetch_failed",
+        "configuration",
+        hook=hook,
+        http_status=error.code if isinstance(error, VantageHTTPError) else None,
+    )
+
+
+def classifier_state(home, connection, identity, hook):
     try:
         destination = classifier_endpoint()
-        identity = classifier_identity(token, destination)
-        markdown = get_json(destination, token).get("classifier_markdown")
-        if not isinstance(markdown, str) or not markdown.strip():
-            raise SetupError("Vantage returned an empty classifier document.")
-    except (SetupError, OSError) as error:
-        cache.unlink(missing_ok=True)
-        from diagnostics import report_error
+    except SetupError:
+        return {}
+    cache = connection.execute(
+        """SELECT etag, document, checked_at FROM classifiers WHERE scope = ? AND endpoint = ?""",
+        (identity.scope, destination),
+    ).fetchone()
+    if identity.reason and identity.reason != "unavailable":
+        return {}
+    if not identity.account:
+        return {}
+    now = time.time()
+    if hook != "SessionStart" and cache and cache["checked_at"] > now - 300:
+        return json.loads(cache["document"])
 
-        report_error(
-            home,
-            "classifier_fetch_failed",
-            "configuration",
-            hook="SessionStart",
-            http_status=error.code if isinstance(error, VantageHTTPError) else None,
+    etag = cache["etag"] if cache else None
+    try:
+        document, etag = get_json(destination, identity.token, etag)
+    except VantageHTTPError as error:
+        fallback = os.environ.get(CLASSIFIER_TOKEN_ENV, "").strip()
+        if error.code not in (401, 403, 404):
+            report_classifier_failure(home, hook, error)
+            return json.loads(cache["document"]) if cache else {}
+        if not token_ok(fallback, "vntg_cr_"):
+            report_classifier_failure(home, hook, error)
+            document = {}
+        else:
+            try:
+                # A legacy endpoint may return only classifier_markdown.
+                document, _ = get_json(destination, fallback)
+                if document is None:
+                    return {}
+                # Legacy responses do not identify their account.
+                document["commit_message_policy"] = "none"
+                etag = None
+            except SetupError as fallback_error:
+                report_classifier_failure(home, hook, fallback_error)
+                return {}
+    except SetupError as error:
+        report_classifier_failure(home, hook, error)
+        return json.loads(cache["document"]) if cache else {}
+
+    if document is None:
+        if not cache:
+            return {}
+        document = json.loads(cache["document"])
+    policy = document.get("commit_message_policy")
+    document["commit_message_policy"] = policy if policy in ("full", "tickets_only") else "none"
+    with connection:
+        connection.execute(
+            "INSERT OR REPLACE INTO classifiers VALUES (?, ?, ?, ?, ?)",
+            (identity.scope, destination, etag, json.dumps(document), now),
         )
-        return
-    write_json(cache, {"credential": identity, "markdown": markdown})
+    return document

@@ -1,97 +1,41 @@
-from contextlib import contextmanager
 import http.client
 import json
 import os
-from pathlib import Path
+import shutil
 import sqlite3
+import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
-import uuid
+from contextlib import contextmanager
+from email.utils import parsedate_to_datetime
+from pathlib import Path
 
 from background import start_background
-from configuration import (
-    DEFAULT_INGEST_ENDPOINT,
-    NoRedirect,
-    SetupError,
-    digest,
-    ingest_endpoint,
-    private_dir,
-    read_json,
-    token_ok,
-)
+from configuration import NoRedirect, SetupError, ingest_token
 from diagnostics import report_error
-from github import github_pr_tags
+from git_history import collect_commits, queue_commits
+from github import github_login, github_pr_tags
+from migration import import_legacy
+from outbox import (
+    PR_WINDOW,
+    database_path,
+    outbox,
+    prune,
+    queue_event,
+    queue_status,
+    resolve_identity,
+)
+from wire import MAX_TAGS, TAG_KEY, VERSION, encode_logs, tag_value
 
-
-INGEST_TOKEN_ENV = "VANTAGE_CLAUDE_INGEST_TOKEN"
-MANIFEST = Path(__file__).resolve().parents[1] / ".claude-plugin" / "plugin.json"
-VERSION = read_json(MANIFEST).get("version", "unknown")
-EVENT_NAME = "vantage.turn_attribution"
-SERVICE_NAME = "vantage-agent-hook"
 BATCH_SIZE = 32
-RECEIPT_LIFETIME = 7 * 24 * 60 * 60
-MAX_RESPONSE_BYTES = 16 * 1024
-TRANSPORT_ERRORS = (OSError, http.client.HTTPException, ValueError)
-
-
-class ExportRejected(Exception):
-    def __init__(self, http_status=None):
-        self.http_status = http_status
-
-
-class ExportUnavailable(Exception):
-    def __init__(self, retry_after=0, http_status=None):
-        self.retry_after = retry_after
-        self.http_status = http_status
-
-
-def ingest_token():
-    token = os.environ.get(INGEST_TOKEN_ENV)
-    return token if token_ok(token, "vntg_ti_") else None
-
-
-def queue_credential(token, destination):
-    # Keep production entries made by older plugin versions drainable.
-    return digest(token if destination == DEFAULT_INGEST_ENDPOINT else destination + "\0" + token)
-
-
-def database_path(home, name):
-    path = private_dir(home) / name
-    if path.is_symlink():
-        raise SetupError("Vantage sender state must use a regular file.")
-    return path
+HTTP_TIMEOUT = 5
 
 
 @contextmanager
-def outbox(home):
-    connection = sqlite3.connect(str(database_path(home, "attribution-outbox.sqlite3")), timeout=2)
-    try:
-        connection.executescript("""
-            CREATE TABLE IF NOT EXISTS events (
-                event_id TEXT PRIMARY KEY,
-                credential TEXT NOT NULL,
-                timestamp_ns INTEGER NOT NULL,
-                payload TEXT,
-                status TEXT NOT NULL DEFAULT 'pending'
-            );
-            CREATE INDEX IF NOT EXISTS pending_events
-                ON events (credential, timestamp_ns) WHERE status = 'pending';
-            CREATE TABLE IF NOT EXISTS retries (
-                credential TEXT PRIMARY KEY,
-                failures INTEGER NOT NULL,
-                retry_at REAL NOT NULL
-            );
-        """)
-        with connection:
-            yield connection
-    finally:
-        connection.close()
-
-
-@contextmanager
-def sender_lock(home):
-    connection = sqlite3.connect(str(database_path(home, "attribution-sender.sqlite3")), timeout=0)
+def sender_lock(home, timeout, name="sender-lock.sqlite3"):
+    connection = sqlite3.connect(database_path(home, name), timeout=timeout)
     try:
         try:
             connection.execute("BEGIN IMMEDIATE")
@@ -105,223 +49,300 @@ def sender_lock(home):
         connection.close()
 
 
-def queue_turn(home, token, session_id, prompt_id, observation, tags, *, classifier_ran=False):
-    ended_ns = time.time_ns()
-    event_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"vantage/claude_code/turn/{session_id}/{prompt_id}"))
-    facts = {
-        key: observation[key]
-        for key in ("repository", "branch", "default_ref", "ticket")
-        if isinstance(observation.get(key), str)
-    }
-    commit = observation.get("commit")
-    if isinstance(commit, str):
-        facts["head"] = commit
-    git_tags = {"ticket_id": facts["ticket"]} if facts.get("ticket") else {}
-    classifier_tags = {name: value for name, value in tags.items() if name not in ("hooks_ran", "classifier_ran")}
-    execution = {"hooks_ran": True}
-    if classifier_ran:
-        execution["classifier_ran"] = True
-    state = {
-        "ended_ns": ended_ns,
-        "git": [{"facts": facts}] if facts else [],
-        "tags": {**git_tags, **classifier_tags, **dict.fromkeys(execution, "true")},
-        "tag_sources": dict.fromkeys(execution, "plugin"),
-        **execution,
-    }
-    payload = {
-        "agent": "claude_code",
-        "event.name": EVENT_NAME,
-        "event_id": event_id,
-        "session.id": session_id,
-        "prompt.id": prompt_id,
-        "revision": 1,
-        "state": json.dumps(state, separators=(",", ":"), sort_keys=True),
-        "vantage.capture.source": "Stop",
-        "vantage.plugin.version": VERSION,
-        "vantage.schema.version": "1",
-    }
-    if facts.get("branch") and facts.get("repository", "").startswith("github.com/"):
-        payload["pending_github_pr"] = True
-    with outbox(home) as connection:
-        connection.execute(
-            "INSERT OR IGNORE INTO events (event_id, credential, timestamp_ns, payload) VALUES (?, ?, ?, ?)",
-            (event_id, queue_credential(token, ingest_endpoint()), ended_ns, json.dumps(payload, separators=(",", ":"))),
+def curl_request(identity, data):
+    with tempfile.TemporaryDirectory(prefix="vantage-otlp-") as directory:
+        request = Path(directory) / "logs.pb"
+        request.write_bytes(data)
+        result = subprocess.run(
+            [
+                "curl",
+                "--disable",
+                "--silent",
+                "--max-time",
+                str(HTTP_TIMEOUT),
+                "--proto",
+                "=https,http",
+                "--request",
+                "POST",
+                "--header",
+                "Content-Type: application/x-protobuf",
+                "--header",
+                "@-",
+                "--data-binary",
+                f"@{request}",
+                "--dump-header",
+                "-",
+                "--output",
+                os.devnull,
+                "--write-out",
+                "%{http_code}",
+                "--url",
+                identity.endpoint,
+            ],
+            input=f"Authorization: Bearer {identity.token}\nUser-Agent: vantage-claude-plugin/{VERSION}\n".encode(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=HTTP_TIMEOUT + 1,
+            check=False,
         )
+    code = result.stdout[-3:]
+    if result.returncode or len(code) != 3 or not code.isdigit():
+        return 0, ""
+    retry = ""
+    for line in result.stdout[:-3].splitlines():
+        if line.startswith(b"HTTP/"):
+            retry = ""
+        elif line.lower().startswith(b"retry-after:"):
+            retry = line.partition(b":")[2].decode("ascii", errors="replace").strip()
+    return int(code), retry
 
 
-def attribute(key, value):
-    encoded = {"intValue": str(value)} if type(value) is int else {"stringValue": value}
-    return {"key": key, "value": encoded}
-
-
-def encode_logs(rows):
-    records = [
-        {
-            "timeUnixNano": str(timestamp),
-            "body": {"stringValue": EVENT_NAME},
-            "attributes": [attribute(key, value) for key, value in json.loads(payload).items()],
-        }
-        for _, timestamp, payload in rows
-    ]
-    return json.dumps({
-        "resourceLogs": [{
-            "resource": {
-                "attributes": [
-                    attribute("service.name", SERVICE_NAME),
-                    attribute("vantage.source", "claude_code_hook"),
-                ]
-            },
-            "scopeLogs": [{"scope": {"name": SERVICE_NAME}, "logRecords": records}],
-        }]
-    }, separators=(",", ":")).encode()
-
-
-def export(rows, token):
+def urllib_request(identity, data):
     request = urllib.request.Request(
-        ingest_endpoint(),
-        data=encode_logs(rows),
+        identity.endpoint,
+        data=data,
+        method="POST",
         headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
+            "Authorization": f"Bearer {identity.token}",
+            "Content-Type": "application/x-protobuf",
             "User-Agent": f"vantage-claude-plugin/{VERSION}",
         },
     )
     try:
-        with urllib.request.build_opener(NoRedirect()).open(request, timeout=4) as response:
-            if response.status != 200 or response.headers.get_content_type() != "application/json":
-                raise ExportUnavailable(http_status=response.status)
-            body = response.read(MAX_RESPONSE_BYTES + 1)
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=HTTP_TIMEOUT) as response:
+            return response.status, response.headers.get("Retry-After", "")
     except urllib.error.HTTPError as error:
         retry_after = error.headers.get("Retry-After", "")
-        code = error.code
         if error.fp is not None:
             error.close()
-        if code in (400, 413):
-            raise ExportRejected(http_status=code) from None
-        if retry_after.isascii() and retry_after.isdigit() and len(retry_after) <= 7:
-            raise ExportUnavailable(int(retry_after), http_status=code) from None
-        raise ExportUnavailable(http_status=code) from None
-    except TRANSPORT_ERRORS as error:
-        raise ExportUnavailable() from error
-    if len(body) > MAX_RESPONSE_BYTES:
-        raise ExportUnavailable()
+        return error.code, retry_after
+
+
+def export(rows, identity):
+    request = urllib_request if os.name == "nt" else curl_request
     try:
-        result = json.loads(body)
-    except ValueError as error:
-        raise ExportUnavailable() from error
-    if not isinstance(result, dict) or result.keys() - {"partialSuccess"}:
-        raise ExportUnavailable()
-    partial = result.get("partialSuccess", {})
-    if not isinstance(partial, dict):
-        raise ExportUnavailable()
-    rejected = partial.get("rejectedLogRecords", 0)
-    if isinstance(rejected, str) and rejected.isascii() and rejected.isdigit() and len(rejected) <= 20:
-        rejected = int(rejected)
-    if type(rejected) is not int or rejected < 0:
-        raise ExportUnavailable()
-    if rejected:
-        raise ExportRejected()
+        return request(identity, encode_logs(rows))
+    except (OSError, subprocess.TimeoutExpired, http.client.HTTPException):
+        return 0, ""
 
 
-def resolve_github_prs(connection, rows):
-    lookups = {}
-    updates = []
-    for index, (event_id, timestamp, data) in enumerate(rows):
-        payload = json.loads(data)
-        if not payload.pop("pending_github_pr", False):
-            continue
-        state = json.loads(payload["state"])
-        facts = state["git"][-1]["facts"]
-        key = (facts["repository"], facts["branch"], facts.get("head"))
-        if key not in lookups:
-            lookups[key] = github_pr_tags(*key)
-        github_tags = lookups[key]
-        classifier_tags = state["tags"]
-        if not any(
-            name in classifier_tags and classifier_tags[name] != github_tags.get(name)
-            for name in ("pull_request_id", "pull_request_url", "pull_request_provider")
-        ):
-            state["tags"] = {**github_tags, **classifier_tags}
-        payload["state"] = json.dumps(state, separators=(",", ":"), sort_keys=True)
-        data = json.dumps(payload, separators=(",", ":"))
-        rows[index] = (event_id, timestamp, data)
-        updates.append((data, event_id))
-    if updates:
-        with connection:
-            connection.executemany("UPDATE events SET payload = ? WHERE event_id = ?", updates)
-
-
-def flush(home):
-    token = ingest_token()
-    if not token:
+def retry_seconds(value):
+    if value.isascii() and value.isdigit() and len(value) < 10:
+        return int(value)
+    try:
+        return max(0, parsedate_to_datetime(value).timestamp() - time.time())
+    except (TypeError, ValueError, OverflowError):
         return 0
-    credential = queue_credential(token, ingest_endpoint())
-    with sender_lock(home) as acquired:
-        if not acquired:
-            return 0
-        with outbox(home) as connection:
-            retry = connection.execute(
-                "SELECT failures, retry_at FROM retries WHERE credential = ?", (credential,)
+
+
+def deliver(home, connection, identity, ignore_backoff=False):
+    scope = identity.scope
+    state = connection.execute("SELECT * FROM health WHERE scope = ?", (scope,)).fetchone()
+    now = time.time()
+    # A rotated credential can try immediately after an auth refusal.
+    if (
+        state
+        and not ignore_backoff
+        and state["retry_at"] > now
+        and state["refused_token"] in (None, identity.fingerprint)
+    ):
+        return 0, 0
+    rows = connection.execute(
+        """SELECT * FROM events WHERE scope = ? AND status = 'pending'
+           ORDER BY updated_at, id LIMIT ?""",
+        (scope, BATCH_SIZE),
+    ).fetchall()
+    if not rows:
+        return 0, 0
+    code, retry_after = export(rows, identity)
+    delivered = 200 <= code < 300  # OTLP partial_success is a delivery acknowledgement.
+    auth = code in (401, 403)
+    permanent = 400 <= code < 500 and code not in (401, 403, 408, 429)
+    with connection:
+        connection.execute("INSERT OR IGNORE INTO health (scope) VALUES (?)", (scope,))
+        if delivered or permanent:
+            connection.executemany(
+                """UPDATE events SET status = ?, lookup_at = CASE WHEN ? THEN NULL ELSE lookup_at END
+                   WHERE scope = ? AND id = ? AND revision = ?""",
+                [
+                    ("sent" if delivered else "dead_letter", permanent, scope, row["id"], row["revision"])
+                    for row in rows
+                ],
+            )
+            connection.execute(
+                """UPDATE health SET failures = 0, retry_at = 0, refused_token = NULL, refusal = NULL,
+                   last_ack = CASE WHEN ? THEN ? ELSE last_ack END WHERE scope = ?""",
+                (delivered, now, scope),
+            )
+        else:
+            failures = state["failures"] if state and not state["refused_token"] else 0
+            delay = max(retry_seconds(retry_after), min(300, 5 * 2 ** min(failures, 6)))
+            reason = f"was rejected (HTTP {code})" if auth else None
+            connection.execute(
+                "UPDATE health SET failures = ?, retry_at = ?, refused_token = ?, refusal = ? WHERE scope = ?",
+                (failures + 1, now + delay, identity.fingerprint if auth else None, reason, scope),
+            )
+            if auth:
+                # Ask token/validate for the expiration or revocation reason on the next hook.
+                connection.execute("UPDATE auth SET checked_at = 0 WHERE fingerprint = ?", (identity.fingerprint,))
+    if not delivered:
+        report_error(
+            home,
+            "ingest_rejected" if permanent else "ingest_unavailable",
+            "attribution_sender",
+            http_status=code or None,
+        )
+    return (len(rows) if delivered or permanent else 0), (len(rows) if delivered else 0)
+
+
+def add_github_pr(document, github_tags):
+    if not github_tags or any(
+        f"vntg.tag.{key}" in document and document[f"vntg.tag.{key}"] != github_tags.get(key)
+        for key in ("pull_request_id", "pull_request_url", "pull_request_provider")
+    ):
+        return
+
+    available = MAX_TAGS - sum(key.startswith("vntg.tag.") for key in document)
+    for key, value in github_tags.items():
+        tag = f"vntg.tag.{key}"
+        if available > 0 and tag not in document and TAG_KEY.fullmatch(key) and tag_value(value):
+            document[tag] = value
+            available -= 1
+
+    document["pr_url"] = github_tags["pull_request_url"]
+    document["pr_number"] = int(github_tags["pull_request_id"].rsplit("#", 1)[1])
+    document["pr"] = github_tags["pull_request_id"]
+    document["pr_source"] = "explicit"
+
+
+def enrich_turns(connection, identity):
+    now = time.time()
+    rows = connection.execute(
+        """SELECT * FROM events WHERE scope = ? AND lookup_at <= ?
+           ORDER BY lookup_at, updated_at LIMIT ?""",
+        (identity.scope, now, BATCH_SIZE),
+    ).fetchall()
+    if not rows:
+        return
+    login = github_login()
+    lookups = {}
+    for row in rows:
+        document = json.loads(row["document"])
+        facts = tuple(document.get(key) for key in ("repository", "branch", "head"))
+        needs_pr = (
+            document.get("ended_ns")
+            and facts[0]
+            and facts[0].startswith("github.com/")
+            and facts[1]
+            and not document.get("branch_is_default")
+        )
+        if needs_pr and facts not in lookups:
+            lookups[facts] = github_pr_tags(*facts)
+        tags = lookups.get(facts, {})
+        with connection:
+            # Keep all capture-time facts. In particular do not overwrite the
+            # device or end time with the sender's and lookup's values.
+            connection.execute("BEGIN IMMEDIATE")
+            current = connection.execute(
+                "SELECT revision FROM events WHERE scope = ? AND id = ?", (identity.scope, row["id"])
             ).fetchone()
-            failures, retry_at = retry or (0, 0)
-            if retry_at > time.time():
-                return 0
-            rows = connection.execute(
-                """
-                SELECT event_id, timestamp_ns, payload FROM events
-                WHERE credential = ? AND status = 'pending'
-                ORDER BY timestamp_ns, event_id LIMIT ?
-                """,
-                (credential, BATCH_SIZE),
-            ).fetchall()
-            if not rows:
-                return 0
-            resolve_github_prs(connection, rows)
-            try:
-                export(rows, token)
-            except ExportUnavailable as error:
-                wait = max(error.retry_after, min(300, 5 * 2 ** min(failures, 6)))
-                connection.execute(
-                    "INSERT OR REPLACE INTO retries VALUES (?, ?, ?)",
-                    (credential, failures + 1, time.time() + wait),
-                )
-                error_code, http_status = "ingest_unavailable", error.http_status
-            except ExportRejected as error:
-                connection.executemany(
-                    "UPDATE events SET status = 'rejected' WHERE event_id = ?",
-                    [(event_id,) for event_id, _, _ in rows],
-                )
-                connection.execute("DELETE FROM retries WHERE credential = ?", (credential,))
-                error_code, http_status = "ingest_rejected", error.http_status
-            else:
-                connection.executemany(
-                    "UPDATE events SET status = 'sent', payload = NULL WHERE event_id = ?",
-                    [(event_id,) for event_id, _, _ in rows],
-                )
-                connection.execute("DELETE FROM retries WHERE credential = ?", (credential,))
-                connection.execute(
-                    "DELETE FROM events WHERE status = 'sent' AND timestamp_ns < ?",
-                    (time.time_ns() - RECEIPT_LIFETIME * 1_000_000_000,),
-                )
-                return len(rows)
-
-    report_error(home, error_code, "attribution_sender", http_status=http_status)
-    return 0
+            if not current or current["revision"] != row["revision"]:
+                continue
+            if login:
+                document["vntg.meta.github_login"] = login
+            add_github_pr(document, tags)
+            queue_event(connection, identity.scope, row["id"], row["timestamp_ns"], document)
+            attempts = row["lookup_attempts"] + 1
+            retry = ((needs_pr and not tags) or not login) and now - row["timestamp_ns"] / 1_000_000_000 < PR_WINDOW
+            due = now + min(3600, 30 * 2 ** min(attempts - 1, 7)) if retry else None
+            connection.execute(
+                "UPDATE events SET lookup_at = ?, lookup_attempts = ? WHERE scope = ? AND id = ?",
+                (due, attempts, identity.scope, row["id"]),
+            )
 
 
-def queue_status(home):
-    if not (home / "vantage" / "attribution-outbox.sqlite3").is_file():
-        return {"pending": 0, "rejected": 0}
-    with outbox(home) as connection:
-        counts = dict(connection.execute(
-            "SELECT status, COUNT(*) FROM events WHERE status IN ('pending', 'rejected') GROUP BY status"
-        ))
-    return {"pending": counts.get("pending", 0), "rejected": counts.get("rejected", 0)}
+def flush(home, connection, identity, once=False):
+    prune(connection, time.time())
+    if not identity or not identity.account or (identity.reason and identity.reason != "unavailable"):
+        return 0
+    sent = 0
+    while True:
+        processed, delivered = deliver(home, connection, identity, ignore_backoff=once)
+        sent += delivered
+        if not processed:
+            break
+    return sent
+
+
+def enrich(connection, identity):
+    enrich_turns(connection, identity)
+    job = connection.execute(
+        """SELECT * FROM git_jobs WHERE scope = ? AND completed_generation < generation
+           ORDER BY updated_at LIMIT 1""",
+        (identity.scope,),
+    ).fetchone()
+    if job:
+        observed = {
+            record[0]
+            for record in connection.execute(
+                "SELECT sha FROM git_commits WHERE scope = ? AND worktree = ?",
+                (job["scope"], job["worktree"]),
+            )
+        }
+        queue_commits(connection, job, collect_commits(job, observed))
+
+
+def has_queue(home):
+    directory = home / "vantage"
+    return any((directory / name).is_file() for name in ("telemetry.sqlite3", "attribution-outbox.sqlite3"))
+
+
+def run_sender(home):
+    if not has_queue(home):
+        return {"sent": 0, "pending": 0, "dead_letter": 0}
+    with sender_lock(home, timeout=5) as acquired:
+        if not acquired:
+            return {"sent": 0, "busy": True}
+        with outbox(home) as connection:
+            identity = resolve_identity(connection)
+            import_legacy(home, connection, identity)
+            sent = flush(home, connection, identity)
+            status = queue_status(connection, identity)
+    # Slow Git/GitHub lookups must never hold the transport lock. Another hook
+    # can deliver new turns while this worker refreshes an earlier observation.
+    if identity and identity.account and identity.reason in ("", "unavailable"):
+        with sender_lock(home, timeout=0, name="enrichment-lock.sqlite3") as acquired:
+            if acquired and has_queue(home):
+                with outbox(home) as connection:
+                    enrich(connection, identity)
+        if acquired and has_queue(home):
+            with sender_lock(home, timeout=5) as sending:
+                if sending and has_queue(home):
+                    with outbox(home) as connection:
+                        sent += flush(home, connection, identity)
+                        status = queue_status(connection, identity)
+    return {"sent": sent, **status}
+
+
+def remove(home):
+    directory = home / "vantage"
+    if not directory.exists() and not directory.is_symlink():
+        return 0
+    enrichment_lock = sender_lock(home, timeout=10, name="enrichment-lock.sqlite3")
+    with enrichment_lock as idle, sender_lock(home, timeout=10) as acquired:
+        if not (idle and acquired):
+            raise SetupError("Vantage is still processing telemetry. Try remove again when it finishes.")
+        sent = 0
+        if has_queue(home):
+            with outbox(home) as connection:
+                identity = resolve_identity(connection)
+                import_legacy(home, connection, identity)
+                sent = flush(home, connection, identity, once=True)
+    shutil.rmtree(directory)
+    return sent
 
 
 def start_sender(home):
-    if not (home / "vantage" / "attribution-outbox.sqlite3").is_file():
-        return
     if not ingest_token():
         return
     start_background(

@@ -1,29 +1,26 @@
-from contextlib import contextmanager
 import http.client
 import json
-import os
-from pathlib import Path
 import sqlite3
 import sys
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
+from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from background import start_background
 from configuration import (
     NoRedirect,
     SetupError,
+    digest,
     ingest_endpoint,
+    ingest_token,
     private_dir,
-    read_json,
-    token_ok,
+    validate_token,
 )
+from wire import VERSION
 
-
-INGEST_TOKEN_ENV = "VANTAGE_CLAUDE_INGEST_TOKEN"
-MANIFEST = Path(__file__).resolve().parents[1] / ".claude-plugin" / "plugin.json"
-VERSION = read_json(MANIFEST).get("version", "")
 SERVICE_NAME = "vantage-claude-plugin"
 EVENT_NAME = "plugin.error"
 DIAGNOSTIC_PATH = "/v1/diagnostics/logs"
@@ -82,20 +79,29 @@ def encode_diagnostic_log(error_code, component, hook=None, http_status=None, se
     if type(http_status) is int and 100 <= http_status <= 599:
         record_attrs.append(attribute("http.response.status_code", http_status))
 
-    return json.dumps({
-        "resourceLogs": [{
-            "resource": {"attributes": resource_attrs},
-            "scopeLogs": [{
-                "scope": {"name": SERVICE_NAME},
-                "logRecords": [{
-                    "timeUnixNano": str(time.time_ns()),
-                    "severityNumber": severity_number,
-                    "severityText": severity_text,
-                    "attributes": record_attrs,
-                }],
-            }],
-        }]
-    }, separators=(",", ":")).encode()
+    return json.dumps(
+        {
+            "resourceLogs": [
+                {
+                    "resource": {"attributes": resource_attrs},
+                    "scopeLogs": [
+                        {
+                            "scope": {"name": SERVICE_NAME},
+                            "logRecords": [
+                                {
+                                    "timeUnixNano": str(time.time_ns()),
+                                    "severityNumber": severity_number,
+                                    "severityText": severity_text,
+                                    "attributes": record_attrs,
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+        },
+        separators=(",", ":"),
+    ).encode()
 
 
 @contextmanager
@@ -134,12 +140,16 @@ def should_send(home, key, now):
 
 
 def report_error(home, error_code, component, hook=None, http_status=None, severity="error"):
-    token = os.environ.get(INGEST_TOKEN_ENV)
-    if not token_ok(token, "vntg_ti_"):
+    token = ingest_token()
+    if not token:
         return False
     if hook not in ("SessionStart", "UserPromptSubmit", "Stop"):
         hook = None
-    throttle_key = f"{error_code}:{component}:{hook or ''}:{http_status or ''}"
+    try:
+        scope = digest(ingest_endpoint() + "\0" + token)
+    except SetupError:
+        return False
+    throttle_key = f"{scope}:{error_code}:{component}:{hook or ''}:{http_status or ''}"
     if not should_send(home, throttle_key, time.time()):
         return False
     payload = encode_diagnostic_log(error_code, component, hook, http_status, severity)
@@ -151,10 +161,11 @@ def report_error(home, error_code, component, hook=None, http_status=None, sever
 
 
 def send_diagnostic(payload):
-    token = os.environ.get(INGEST_TOKEN_ENV)
-    if not token_ok(token, "vntg_ti_"):
+    token = ingest_token()
+    if not token:
         return False
     try:
+        validate_token(ingest_endpoint(), token)
         endpoint = diagnostics_endpoint()
         request = urllib.request.Request(
             endpoint,
@@ -168,6 +179,10 @@ def send_diagnostic(payload):
         with urllib.request.build_opener(NoRedirect()).open(request, timeout=REQUEST_TIMEOUT) as response:
             response.read(256)
             return 200 <= response.status < 300
+    except urllib.error.HTTPError as error:
+        if error.fp is not None:
+            error.close()
+        return False
     except TRANSPORT_ERRORS:
         return False
 

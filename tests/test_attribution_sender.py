@@ -1,394 +1,389 @@
-from email.message import Message
 import json
 import os
-from pathlib import Path
+import shutil
 import sqlite3
-import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
-from unittest.mock import MagicMock, patch
+from contextlib import closing
+from email.message import Message
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
 from urllib.error import HTTPError
-
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "plugins" / "vantage" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-import attribution_sender as sender
-from attribution import connect, hook, set_turn_attribution
-from configuration import CLASSIFIER_TOKEN_ENV, DEFAULT_INGEST_ENDPOINT, INGEST_ENDPOINT_ENV, write_json
-
+from attribution_sender import deliver, enrich_turns, remove, run_sender, urllib_request
+from configuration import (
+    INGEST_ENDPOINT_ENV,
+    INGEST_TOKEN_ENV,
+    Identity,
+    SetupError,
+    VantageHTTPError,
+    digest,
+    get_json,
+)
+from outbox import (
+    DAY,
+    RETENTION,
+    outbox,
+    prune,
+    queue_event,
+    queue_status,
+    resolve_identity,
+)
+from wire import encode_logs, event
 
 TOKEN = "vntg_ti_test.attribution.signature"
-OTHER_TOKEN = "vntg_ti_other.attribution.signature"
+ROTATED = "vntg_ti_another.attribution.signature"
 
 
 class SenderTest(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.home = Path(temporary.name)
-        env = patch.dict(os.environ)
-        env.start()
-        self.addCleanup(env.stop)
-        os.environ.pop(sender.INGEST_TOKEN_ENV, None)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        environment = patch.dict(os.environ, {INGEST_TOKEN_ENV: TOKEN})
+        environment.start()
+        self.addCleanup(environment.stop)
         os.environ.pop(INGEST_ENDPOINT_ENV, None)
-        os.environ.pop(CLASSIFIER_TOKEN_ENV, None)
+        validator = patch("outbox.validate_token", return_value=("account-a", ""))
+        self.validator = validator.start()
+        self.addCleanup(validator.stop)
+        login = patch("attribution_sender.github_login", return_value="verified-dev")
+        self.login = login.start()
+        self.addCleanup(login.stop)
         report = patch("attribution_sender.report_error")
-        self.report_error = report.start()
+        report.start()
         self.addCleanup(report.stop)
 
-    def managed(self, token=TOKEN):
-        return patch.dict(os.environ, {sender.INGEST_TOKEN_ENV: token})
+    def queue(self, db, identity, identifier="id", facts=None, lookup=False, tags=None):
+        data = event(
+            "turn_attribution",
+            "session",
+            identifier,
+            facts or {},
+            tags=tags,
+            environment={"os": "linux", "arch": "x86_64"},
+        )
+        with db:
+            queue_event(db, identity.scope, identifier, time.time_ns(), data, lookup=lookup)
 
-    def test_only_uses_managed_ingest_token(self):
-        write_json(self.home / "settings.json", {"env": {
-            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": DEFAULT_INGEST_ENDPOINT,
-            "OTEL_EXPORTER_OTLP_LOGS_HEADERS": f"Authorization=Bearer {TOKEN}",
-        }})
-        self.assertIsNone(sender.ingest_token())
-        with self.managed(OTHER_TOKEN):
-            self.assertEqual(sender.ingest_token(), OTHER_TOKEN)
+    def test_token_rotation_preserves_queue_and_new_accounts_are_isolated(self):
+        with outbox(self.home) as db:
+            original = resolve_identity(db)
+            self.queue(db, original, "old-turn")
+            with patch.dict(
+                os.environ, {INGEST_TOKEN_ENV: ROTATED, INGEST_ENDPOINT_ENV: "https://INGEST.VANTAGE.SH:443/"}
+            ):
+                rotated = resolve_identity(db)
+                self.assertNotEqual(rotated.fingerprint, original.fingerprint)
+                self.assertEqual(rotated.scope, original.scope)
+                with patch("attribution_sender.export", return_value=(200, "")) as upload:
+                    self.assertEqual(deliver(self.home, db, rotated), (1, 1))
+                    self.assertEqual(upload.call_args.args[0][0]["id"], "old-turn")
+                    self.assertEqual(upload.call_args.args[1].token, ROTATED)
+            self.validator.return_value = ("account-b", "")
+            with patch.dict(os.environ, {INGEST_TOKEN_ENV: "vntg_ti_third.attribution.signature"}):
+                self.assertNotEqual(resolve_identity(db).scope, original.scope)
+            self.validator.return_value = ("account-a", "")
+            with patch.dict(os.environ, {INGEST_ENDPOINT_ENV: "https://other.example.test/v1/logs"}):
+                different = resolve_identity(db)
+                self.assertNotEqual(different.scope, original.scope)
+                self.assertEqual(queue_status(db, different)["pending"], 0)
 
-    @patch("attribution.start_sender")
-    @patch("attribution.classifier_state", return_value={"credential": "managed", "markdown": "# Classifier"})
-    @patch("attribution.git_observation", return_value=("repo", {"repository": "core", "branch": "main"}))
-    @patch("attribution_sender.export")
-    def test_stop_sends_completed_tags_once_and_excludes_hook_content(self, export, _git, _classifier, wake):
-        prompt_id = "550e8400-e29b-41d4-a716-446655440000"
-        hook(self.home, {
-            "hook_event_name": "UserPromptSubmit",
-            "session_id": "session",
-            "prompt_id": prompt_id,
-            "cwd": str(self.home),
-        })
-        set_turn_attribution(self.home, "session", prompt_id, {"ticket": "EXAMPLE-123"})
-        payload = {
-            "hook_event_name": "Stop",
-            "session_id": "session",
-            "prompt_id": prompt_id,
-            "last_assistant_message": "private response",
-            "transcript_path": "/private/transcript.jsonl",
-        }
-        hook(self.home, {
-            "hook_event_name": "UserPromptSubmit", "session_id": "session",
-            "prompt_id": "next-prompt", "cwd": str(self.home),
-        })
-        pending_at_launch = []
-        wake.side_effect = lambda home: pending_at_launch.append(sender.queue_status(home)["pending"])
-        with self.managed():
-            hook(self.home, {**payload, "prompt_id": "stale-prompt"})
-            hook(self.home, {**payload, "prompt_id": None})
-            self.assertEqual(sender.queue_status(self.home)["pending"], 0)
-            hook(self.home, payload)
-            hook(self.home, payload)
-            self.assertEqual(pending_at_launch, [0, 1, 1])
-            self.assertEqual(sender.queue_status(self.home)["pending"], 1)
-            self.assertEqual(sender.flush(self.home), 1)
-            hook(self.home, payload)
-            self.assertEqual(sender.flush(self.home), 0)
-        rows, token = export.call_args.args
-        self.assertEqual(token, TOKEN)
-        serialized = sender.encode_logs(rows).decode()
-        self.assertNotIn(TOKEN, serialized)
-        self.assertNotIn(payload["last_assistant_message"], serialized)
-        self.assertNotIn(payload["transcript_path"], serialized)
-        event = json.loads(rows[0][2])
-        self.assertEqual(event["prompt.id"], prompt_id)
-        self.assertNotIn("turn.id", event)
-        self.assertEqual(event["agent"], "claude_code")
-        state = json.loads(event["state"])
-        self.assertEqual(state["tags"], {
-            "ticket": "EXAMPLE-123", "hooks_ran": "true", "classifier_ran": "true",
-        })
-        self.assertIs(state["hooks_ran"], True)
-        self.assertIs(state["classifier_ran"], True)
-        self.assertEqual(state["git"], [{"facts": {"repository": "core", "branch": "main"}}])
+    def test_offline_new_token_promotes_only_its_verified_rows(self):
+        self.validator.side_effect = SetupError("offline")
+        with outbox(self.home) as db:
+            unknown = resolve_identity(db)
+            self.assertEqual(unknown.reason, "unavailable")
+            self.queue(db, unknown)
+            self.validator.side_effect = None
+            with db:
+                db.execute("UPDATE auth SET checked_at = 0")
+            verified = resolve_identity(db)
+            self.assertNotEqual(unknown.scope, verified.scope)
+            self.assertEqual(queue_status(db, verified)["pending"], 1)
+            self.assertEqual(queue_status(db, unknown)["pending"], 0)
 
-        with self.managed():
-            hook(self.home, {**payload, "prompt_id": "next-prompt"})
-            self.assertEqual(sender.flush(self.home), 1)
-        rows, _ = export.call_args.args
-        inherited = json.loads(json.loads(rows[0][2])["state"])
-        self.assertEqual(inherited["tags"], {"ticket": "EXAMPLE-123", "hooks_ran": "true"})
-        self.assertNotIn("classifier_ran", inherited)
+    def test_personal_or_disabled_identity_cannot_export(self):
+        self.validator.side_effect = VantageHTTPError(403, "requires an organization token")
+        with outbox(self.home) as db:
+            identity = resolve_identity(db)
+            self.assertFalse(identity.account)
+            self.assertEqual(queue_status(db, identity)["auth"], "requires an organization token")
+        with patch("attribution_sender.export") as upload:
+            self.assertEqual(run_sender(self.home)["sent"], 0)
+            upload.assert_not_called()
 
-    @patch("attribution.start_sender")
-    @patch("attribution.git_observation", return_value=("repo", {
-        "branch": "feature/ACME-1", "commit": "a" * 40, "ticket": "ACME-1",
-    }))
-    @patch("attribution_sender.export")
-    def test_stop_exports_branch_ticket_without_a_classifier(self, export, _git, _wake):
-        reference = {"session_id": "session", "prompt_id": "prompt"}
-        with self.managed():
-            self.assertIsNone(hook(self.home, {
-                **reference, "hook_event_name": "UserPromptSubmit", "cwd": str(self.home),
-            }))
-            hook(self.home, {**reference, "hook_event_name": "Stop"})
-            self.assertEqual(sender.flush(self.home), 1)
-        rows, _ = export.call_args.args
-        state = json.loads(json.loads(rows[0][2])["state"])
-        self.assertEqual(state["tags"], {"ticket_id": "ACME-1", "hooks_ran": "true"})
-        self.assertIs(state["hooks_ran"], True)
-        self.assertNotIn("classifier_ran", state)
-        self.assertEqual(state["git"], [{"facts": {
-            "branch": "feature/ACME-1", "head": "a" * 40, "ticket": "ACME-1",
-        }}])
+    def test_status_classifies_delivery_and_preserves_auth_refused_records(self):
+        with outbox(self.home) as db:
+            identity = resolve_identity(db)
+            for code, expected in (
+                (401, "pending"),
+                (403, "pending"),
+                (408, "pending"),
+                (429, "pending"),
+                (502, "pending"),
+                (400, "dead_letter"),
+                (404, "dead_letter"),
+                (422, "dead_letter"),
+                (200, "sent"),
+            ):
+                with self.subTest(code=code):
+                    self.queue(db, identity, "id", {"code": code})
+                    with patch("attribution_sender.export", return_value=(code, "120")):
+                        deliver(self.home, db, identity, ignore_backoff=True)
+                    row = db.execute("SELECT status FROM events").fetchone()[0]
+                    self.assertEqual(row, expected)
+                    status = queue_status(db, identity)
+                    if code in (401, 403):
+                        self.assertIn(str(code), status["auth"])
+                    if expected == "pending":
+                        self.assertGreater(status["retry_at"], time.time() + 100)
+                    if expected == "sent":
+                        self.assertGreater(status["last_ack"], time.time() - 5)
 
-    @patch("attribution.start_sender")
-    @patch("attribution.classifier_state", return_value={"credential": "managed", "markdown": "# Classifier"})
-    @patch("attribution_sender.export")
-    def test_hooks_upgrade_an_existing_database_without_setup(self, export, _classifier, _wake):
-        database = self.home / "vantage" / "turns.sqlite3"
-        database.parent.mkdir()
-        legacy = sqlite3.connect(database)
-        try:
-            legacy.executescript("""
-                CREATE TABLE turns (
-                    session_id TEXT PRIMARY KEY, turn_id TEXT NOT NULL, scope TEXT NOT NULL,
-                    classifier TEXT NOT NULL, observation TEXT NOT NULL, tags TEXT
-                );
-                CREATE TABLE previous_turns (
-                    session_id TEXT NOT NULL, turn_id TEXT NOT NULL, observation TEXT NOT NULL,
-                    tags TEXT, superseded_at INTEGER NOT NULL, PRIMARY KEY (session_id, turn_id)
-                );
-            """)
-            with legacy:
-                legacy.execute(
-                    "INSERT INTO turns VALUES (?, ?, ?, ?, ?, ?)",
-                    ("active", "old-active", "repo", "revision", "{}", json.dumps({"purpose": "research"})),
-                )
-                legacy.execute(
-                    "INSERT INTO previous_turns VALUES (?, ?, ?, ?, ?)",
-                    ("session", "old", "{}", json.dumps({"purpose": "development"}), int(time.time())),
-                )
-        finally:
-            legacy.close()
+    def test_auth_backoff_does_not_block_rotated_token(self):
+        with outbox(self.home) as db:
+            old = resolve_identity(db)
+            self.queue(db, old)
+            with patch("attribution_sender.export", return_value=(401, "")):
+                deliver(self.home, db, old)
+            with patch.dict(os.environ, {INGEST_TOKEN_ENV: ROTATED}):
+                new = resolve_identity(db)
+                with patch("attribution_sender.export", return_value=(200, "")) as upload:
+                    self.assertEqual(deliver(self.home, db, new), (1, 1))
+                    self.assertEqual(upload.call_args.args[1].token, ROTATED)
 
-        reference = {"session_id": "session", "prompt_id": "prompt"}
-        submit = {**reference, "hook_event_name": "UserPromptSubmit", "cwd": str(self.home)}
-        with self.managed():
-            hook(self.home, {**reference, "prompt_id": "old", "hook_event_name": "Stop"})
-            hook(self.home, {"session_id": "active", "prompt_id": "old-active", "hook_event_name": "Stop"})
-            hook(self.home, submit)
-            set_turn_attribution(self.home, "session", "prompt", {})
-            hook(self.home, submit)
-            with patch("attribution.git_observation", return_value=("scope", {"branch": "feature"})):
-                hook(self.home, {**submit, "hook_event_name": "Stop"})
-            self.assertEqual(sender.flush(self.home), 3)
+    def test_inflight_ack_does_not_erase_stop_revision(self):
+        with outbox(self.home) as db:
+            identity = resolve_identity(db)
+            self.queue(db, identity)
 
-        rows, _ = export.call_args.args
-        old, old_active, saved = [json.loads(json.loads(row[2])["state"]) for row in rows]
-        self.assertEqual(old["tags"], {"purpose": "development", "hooks_ran": "true"})
-        self.assertEqual(old_active["tags"], {"purpose": "research", "hooks_ran": "true"})
-        self.assertNotIn("classifier_ran", old)
-        self.assertNotIn("classifier_ran", old_active)
-        self.assertEqual(saved["tags"], {"hooks_ran": "true", "classifier_ran": "true"})
-        self.assertIs(saved["classifier_ran"], True)
-        self.assertEqual(saved["git"], [{"facts": {"branch": "feature"}}])
-        self.assertEqual(saved["tag_sources"], {"hooks_ran": "plugin", "classifier_ran": "plugin"})
-        with connect(self.home) as connection:
-            tables = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        self.assertEqual(tables, {"turns", "previous_turns"})
+            def upload(rows, _):
+                with outbox(self.home) as concurrent:
+                    self.queue(concurrent, identity, facts={"ended_ns": 10})
+                return 200, ""
 
-    @patch("attribution.start_sender")
-    @patch("attribution_sender.export")
-    def test_stop_attributes_a_pr_opened_during_the_turn(self, export, _wake):
-        reference = {"session_id": "session", "prompt_id": "prompt"}
-        replies = {
-            ("rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"):
-                f"{self.home}\n{self.home}/.git\n{self.home}/.git",
-            ("symbolic-ref", "--quiet", "HEAD"): "refs/heads/main",
-            ("rev-parse", "--quiet", "--verify", "HEAD^{commit}"): "a" * 40,
-            ("remote", "get-url", "origin"): "git@github.com:org/core.git",
-        }
-        responses = [
-            {"fork": False, "full_name": "org/core", "parent": None},
-            [{
-                "number": 7, "repo": "org/core", "ref": "feature", "sha": "b" * 40,
-                "state": "open", "created_at": "2026-11-04T10:00:00Z", "title": "Fix attribution lookup",
-            }],
-        ]
-        with self.managed(), patch(
-            "attribution.git", side_effect=lambda cwd, *args: replies.get(args, "")
-        ):
-            hook(self.home, {
-                **reference, "hook_event_name": "UserPromptSubmit", "cwd": str(self.home),
-            })
-            replies[("symbolic-ref", "--quiet", "HEAD")] = "refs/heads/feature"
-            replies[("rev-parse", "--quiet", "--verify", "HEAD^{commit}")] = "b" * 40
-            with patch("attribution.subprocess.run", side_effect=[
-                subprocess.CompletedProcess([], 0, stdout=json.dumps(response)) for response in responses
-            ]) as gh:
-                hook(self.home, {**reference, "hook_event_name": "Stop", "cwd": str(self.home)})
-                gh.assert_not_called()
-                export.side_effect = sender.ExportUnavailable()
-                self.assertEqual(sender.flush(self.home), 0)
-                self.assertEqual(gh.call_count, 2)
-                self.assertIn("head=org:feature", gh.call_args.args[0])
-                self.assertIn("title", gh.call_args.args[0][-1])
-                export.side_effect = None
-                with patch("attribution_sender.time.time", return_value=time.time() + 60):
-                    self.assertEqual(sender.flush(self.home), 1)
-                self.assertEqual(gh.call_count, 2)
-        rows, _ = export.call_args.args
-        self.assertEqual(export.call_args_list[0], export.call_args_list[1])
-        payload = json.loads(rows[0][2])
-        self.assertNotIn("pending_github_pr", payload)
-        state = json.loads(payload["state"])
-        self.assertEqual(state["tags"], {
-            "hooks_ran": "true",
-            "pull_request_id": "org/core#7",
-            "pull_request_url": "https://github.com/org/core/pull/7",
-            "pull_request_provider": "github",
-            "pull_request_opened_at": "2026-11-04T10:00:00Z",
-            "pull_request_title": "Fix attribution lookup",
-        })
-        facts = state["git"][0]["facts"]
-        self.assertEqual(facts["repository"], "github.com/org/core")
-        self.assertEqual(facts["branch"], "feature")
-        self.assertEqual(facts["head"], "b" * 40)
+            with patch("attribution_sender.export", side_effect=upload):
+                self.assertEqual(deliver(self.home, db, identity), (1, 1))
+            self.assertEqual(queue_status(db, identity)["pending"], 1)
+            self.assertEqual(json.loads(db.execute("SELECT document FROM events").fetchone()[0])["ended_ns"], 10)
 
-    @patch("attribution_sender.export")
-    def test_classifier_ticket_overrides_branch_ticket(self, export):
-        with self.managed():
-            sender.queue_turn(
-                self.home, TOKEN, "session", "prompt",
-                {"branch": "feature/ACME-1", "ticket": "ACME-1"},
-                {"ticket_id": "ACME-2", "hooks_ran": "false", "classifier_ran": "true"},
-            )
-            self.assertEqual(sender.flush(self.home), 1)
-        rows, _ = export.call_args.args
-        state = json.loads(json.loads(rows[0][2])["state"])
-        self.assertEqual(state["tags"], {"ticket_id": "ACME-2", "hooks_ran": "true"})
-        self.assertNotIn("classifier_ran", state)
+    def test_pr_retry_preserves_origin_device_and_skips_default(self):
+        with outbox(self.home) as db:
+            identity = resolve_identity(db)
+            facts = {"repository": "github.com/org/repo", "branch": "feature", "head": "a" * 40, "ended_ns": 25}
+            self.queue(db, identity, facts=facts, lookup=True)
+            self.queue(db, identity, "default", {**facts, "branch": "main", "branch_is_default": True}, lookup=True)
+            pr = {
+                "pull_request_id": "org/repo#12",
+                "pull_request_url": "https://github.com/org/repo/pull/12",
+                "pull_request_title": "Fixture PR",
+            }
+            with patch("attribution_sender.github_pr_tags", side_effect=[{}, pr]) as lookup:
+                enrich_turns(db, identity)
+                row = db.execute("SELECT * FROM events WHERE id = 'id'").fetchone()
+                self.assertGreater(row["lookup_at"], time.time())
+                self.assertEqual(lookup.call_count, 1)
+                with db:
+                    db.execute("UPDATE events SET lookup_at = 0 WHERE id = 'id'")
+                enrich_turns(db, identity)
+                self.assertEqual(lookup.call_count, 2)
+            enriched = db.execute("SELECT * FROM events WHERE id = 'id'").fetchone()
+            document = json.loads(enriched["document"])
+            self.assertGreater(enriched["revision"], row["revision"])
+            self.assertIsNone(enriched["lookup_at"])
+            self.assertEqual(document["vntg.meta.github_login"], "verified-dev")
+            self.assertEqual(document["vntg.tag.pull_request_title"], "Fixture PR")
+            self.assertEqual(document["pr_number"], 12)
+            self.assertEqual(document["vntg.env.os"], "linux")
+            self.assertEqual(document["vntg.env.arch"], "x86_64")
+            self.assertEqual(document["ended_ns"], 25)
 
-    @patch("attribution_sender.export")
-    def test_classifier_pr_tags_take_precedence_over_github(self, export):
+    def test_classifier_pr_tags_take_precedence_over_github(self):
+        facts = {"repository": "github.com/org/repo", "branch": "feature", "ended_ns": 25}
         github_tags = {
-            "pull_request_id": "org/core#7",
-            "pull_request_url": "https://github.com/org/core/pull/7",
+            "pull_request_id": "org/repo#12",
+            "pull_request_url": "https://github.com/org/repo/pull/12",
             "pull_request_provider": "github",
             "pull_request_title": "GitHub title",
         }
-        facts = {"repository": "github.com/org/core", "branch": "feature"}
-        with self.managed(), patch.object(sender, "github_pr_tags", return_value=github_tags):
-            for number in (7, 8):
-                with self.subTest(number=number):
-                    classifier_tags = {
-                        "pull_request_id": f"org/core#{number}",
-                        "pull_request_title": "Classifier title",
+        conflicts = {
+            "pull_request_id": "org/repo#13",
+            "pull_request_url": "https://github.com/org/repo/pull/13",
+            "pull_request_provider": "gitlab",
+        }
+        matching_tags = {"pull_request_id": "org/repo#12", "pull_request_title": "Classifier title"}
+        full_tags = {**matching_tags, **{f"category{i}": "value" for i in range(30)}}
+        with outbox(self.home) as db, patch("attribution_sender.github_pr_tags", return_value=github_tags):
+            identity = resolve_identity(db)
+            self.queue(db, identity, "matching", facts, lookup=True, tags=matching_tags)
+            self.queue(db, identity, "full", facts, lookup=True, tags=full_tags)
+            for key, value in conflicts.items():
+                self.queue(db, identity, key, facts, lookup=True, tags={**matching_tags, key: value})
+            enrich_turns(db, identity)
+
+            expected = {
+                "matching": {**github_tags, **matching_tags},
+                "full": full_tags,
+                **{key: {**matching_tags, key: value} for key, value in conflicts.items()},
+            }
+            for row in db.execute("SELECT id, document FROM events"):
+                with self.subTest(case=row["id"]):
+                    document = json.loads(row["document"])
+                    tags = {
+                        key[len("vntg.tag.") :]: value
+                        for key, value in document.items()
+                        if key.startswith("vntg.tag.")
                     }
-                    sender.queue_turn(self.home, TOKEN, "session", str(number), facts, classifier_tags)
-                    self.assertEqual(sender.flush(self.home), 1)
-                    rows, _ = export.call_args.args
-                    state = json.loads(json.loads(rows[0][2])["state"])
-                    expected = {**github_tags, **classifier_tags} if number == 7 else classifier_tags
-                    self.assertEqual(state["tags"], {**expected, "hooks_ran": "true"})
+                    self.assertEqual(tags, expected[row["id"]])
+                    self.assertEqual(document.get("pr_number"), None if row["id"] in conflicts else 12)
 
-    @patch("attribution_sender.export")
-    def test_retries_same_events_after_backoff_and_keeps_other_credentials_separate(self, export):
-        sender.queue_turn(self.home, TOKEN, "session", "turn", {}, {})
-        with self.managed(OTHER_TOKEN):
-            self.assertEqual(sender.flush(self.home), 0)
-        export.assert_not_called()
-        with self.managed(), patch("attribution_sender.time.time", return_value=100) as now:
-            export.side_effect = [sender.ExportUnavailable(retry_after=15), None]
-            self.assertEqual(sender.flush(self.home), 0)
-            self.assertEqual(sender.queue_status(self.home)["pending"], 1)
-            now.return_value = 114
-            self.assertEqual(sender.flush(self.home), 0)
-            self.assertEqual(export.call_count, 1)
-            now.return_value = 115
-            self.assertEqual(sender.flush(self.home), 1)
-        first, second = export.call_args_list
-        self.assertEqual(first, second)
-        self.assertEqual(sender.queue_status(self.home)["pending"], 0)
+    def test_ttl_prunes_payload_without_reusing_an_old_revision(self):
+        with outbox(self.home) as db:
+            identity = resolve_identity(db)
+            self.queue(db, identity)
+            old = db.execute("SELECT revision FROM events").fetchone()[0]
+            with db:
+                db.execute("UPDATE events SET updated_at = ?", (time.time() - RETENTION - DAY,))
+            prune(db, time.time())
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 0)
+        with outbox(self.home) as db:
+            self.queue(db, identity)
+            self.assertGreater(db.execute("SELECT revision FROM events").fetchone()[0], old)
 
-    @patch("attribution_sender.export")
-    def test_a_cancelled_export_remains_queued_and_session_start_launches_a_sender(self, export):
-        sender.queue_turn(self.home, TOKEN, "session", "prompt", {}, {})
-        with self.managed():
-            export.side_effect = KeyboardInterrupt
-            with self.assertRaises(KeyboardInterrupt):
-                sender.flush(self.home)
-            self.assertEqual(sender.queue_status(self.home)["pending"], 1)
-            with patch("background.subprocess.Popen") as spawn:
-                hook(self.home, {"hook_event_name": "SessionStart"})
-                args, options = spawn.call_args
-                self.assertEqual(args[0][-1], "flush-attribution")
-                self.assertEqual(options["stdin"], subprocess.DEVNULL)
-                self.assertEqual(options["stdout"], subprocess.DEVNULL)
-                self.assertEqual(options["stderr"], subprocess.DEVNULL)
-                if os.name == "nt":
-                    self.assertTrue(options["creationflags"] & subprocess.DETACHED_PROCESS)
-                else:
-                    self.assertTrue(options["start_new_session"])
-            export.side_effect = None
-            self.assertEqual(sender.flush(self.home), 1)
-        self.assertEqual(export.call_args_list[0], export.call_args_list[1])
+    def test_upgrade_drains_pending_events_for_the_matching_legacy_credential(self):
+        directory = self.home / "vantage"
+        directory.mkdir()
+        legacy = directory / "attribution-outbox.sqlite3"
+        timestamp = time.time_ns()
+        payload = json.dumps(
+            {
+                "session.id": "legacy-session",
+                "prompt.id": "legacy-prompt",
+                "state": json.dumps(
+                    {"ended_ns": timestamp, "classifier_ran": True, "tags": {"purpose": "development"}}
+                ),
+            }
+        )
+        with closing(sqlite3.connect(legacy)) as db, db:
+            db.execute("CREATE TABLE events (credential TEXT, timestamp_ns INTEGER, payload TEXT, status TEXT)")
+            db.executemany(
+                "INSERT INTO events VALUES (?, ?, ?, ?)",
+                [
+                    (digest(TOKEN), timestamp, payload, "pending"),
+                    (digest(ROTATED), timestamp, payload.replace("legacy-prompt", "other-prompt"), "pending"),
+                ],
+            )
+        with patch("attribution_sender.export", return_value=(200, "")) as upload:
+            self.assertEqual(run_sender(self.home)["sent"], 1)
+            self.assertEqual(run_sender(self.home)["sent"], 0)
+        upload.assert_called_once()
+        data = json.loads(upload.call_args.args[0][0]["document"])
+        self.assertEqual(data["prompt.id"], "legacy-prompt")
+        self.assertEqual(data["vntg.tag.purpose"], "development")
+        self.assertEqual(data["vntg.tag.classifier_ran"], "true")
+        self.assertEqual(data["vntg.meta.tag_sources"], {"hooks_ran": "plugin", "classifier_ran": "plugin"})
+        self.assertEqual(data["event.name"], "vntg.event.turn_attribution")
 
-    @patch("attribution_sender.export")
-    def test_switching_destinations_does_not_send_queued_records_to_the_new_endpoint(self, export):
-        with self.managed(), patch.dict(os.environ, {
-            INGEST_ENDPOINT_ENV: "https://ingest-staging.vantage.sh/v1/logs",
-        }):
-            sender.queue_turn(self.home, TOKEN, "session", "staging-prompt", {}, {})
-        with self.managed():
-            self.assertEqual(sender.flush(self.home), 0)
-        export.assert_not_called()
-        with self.managed(), patch.dict(os.environ, {
-            INGEST_ENDPOINT_ENV: "https://ingest-staging.vantage.sh/v1/logs",
-        }):
-            self.assertEqual(sender.flush(self.home), 1)
+    def test_remove_attempts_delivery_once_and_removes_only_plugin_state(self):
+        (self.home / "settings.json").write_text("{}")
+        with outbox(self.home) as db:
+            identity = resolve_identity(db)
+            self.queue(db, identity)
+        with patch("attribution_sender.export", return_value=(503, "")) as upload:
+            self.assertEqual(remove(self.home), 0)
+            upload.assert_called_once()
+        self.assertFalse((self.home / "vantage").exists())
+        self.assertTrue((self.home / "settings.json").is_file())
 
-    @patch("attribution_sender.export", side_effect=sender.ExportRejected())
-    def test_rejected_events_remain_available_without_another_send(self, export):
-        sender.queue_turn(self.home, TOKEN, "session", "turn", {}, {})
-        with self.managed():
-            self.assertEqual(sender.flush(self.home), 0)
-            self.assertEqual(sender.flush(self.home), 0)
-        export.assert_called_once()
-        self.assertEqual(sender.queue_status(self.home), {"pending": 0, "rejected": 1})
+    def test_transport_posts_protobuf_and_handles_partial_response_as_delivery(self):
+        requests = []
 
-    @patch("attribution_sender.urllib.request.build_opener")
-    def test_export_posts_otlp_json_with_bearer_and_checks_acknowledgment(self, opener):
-        sender.queue_turn(self.home, TOKEN, "se-1", "tu-1", {}, {})
-        with sender.outbox(self.home) as db:
-            rows = db.execute("SELECT event_id, timestamp_ns, payload FROM events").fetchall()
-        response = MagicMock()
-        response.status = 200
-        response.headers = Message()
-        response.headers["Content-Type"] = "application/json"
-        response.read.return_value = b"{}"
-        transport = opener.return_value
-        transport.open.return_value.__enter__.return_value = response
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
 
-        sender.export(rows, TOKEN)
-        request = transport.open.call_args.args[0]
-        self.assertEqual(request.full_url, "https://ingest.vantage.sh/v1/logs")
-        self.assertEqual(request.get_method(), "POST")
-        self.assertEqual(request.get_header("Authorization"), f"Bearer {TOKEN}")
-        self.assertEqual(request.get_header("Content-type"), "application/json")
-        manifest = json.loads((SCRIPTS.parent / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(request.get_header("User-agent"), f"vantage-claude-plugin/{manifest['version']}")
-        resource = json.loads(request.data)["resourceLogs"][0]
-        self.assertIn(sender.attribute("vantage.source", "claude_code_hook"), resource["resource"]["attributes"])
-        event = resource["scopeLogs"][0]["logRecords"][0]
-        self.assertEqual(event["body"]["stringValue"], "vantage.turn_attribution")
-        self.assertIn(sender.attribute("prompt.id", "tu-1"), event["attributes"])
+            def do_POST(self):
+                requests.append((self.path, dict(self.headers), self.rfile.read(int(self.headers["Content-Length"]))))
+                # ExportLogsServiceResponse.partial_success.rejected_log_records = 1.
+                body = b"\x0a\x02\x08\x01"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-protobuf")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
 
-        response.read.return_value = b'{"partialSuccess":{"rejectedLogRecords":"1"}}'
-        with self.assertRaises(sender.ExportRejected):
-            sender.export(rows, TOKEN)
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+
+            def request_loop():
+                for _ in range(2 if shutil.which("curl") else 1):
+                    server.handle_request()
+
+            thread = threading.Thread(target=request_loop, daemon=True)
+            server.timeout = 5
+            thread.start()
+            identity = Identity(f"http://127.0.0.1:{server.server_port}/v1/logs", TOKEN, "fingerprint", "account")
+            with outbox(self.home) as db:
+                data = event("git_commit", "session", None, {"head_distance": [2, 5], "in_default": False})
+                with db:
+                    queue_event(db, identity.scope, "id", time.time_ns(), data)
+                rows = db.execute("SELECT * FROM events").fetchall()
+                body = encode_logs(rows)
+                self.assertEqual(urllib_request(identity, body), (200, ""))
+                if shutil.which("curl"):
+                    self.assertEqual(deliver(self.home, db, identity), (1, 1))
+                    self.assertEqual(queue_status(db, identity)["pending"], 0)
+                thread.join(timeout=5)
+        for path, headers, received in requests:
+            self.assertEqual(path, "/v1/logs")
+            self.assertEqual(headers["Authorization"], f"Bearer {TOKEN}")
+            self.assertEqual(headers["Content-Type"], "application/x-protobuf")
+            self.assertEqual(body, received)
+            self.assertIn(b"vntg.event.git_commit", received)
+            self.assertIn(b"vntg.event.revision", received)
+
+
+class ValidationTest(unittest.TestCase):
+    def test_classifier_handles_http_errors_without_response_streams(self):
+        endpoint = "https://example.test/plugins/classifier"
+        with patch("configuration.urllib.request.build_opener") as opener:
+            open_request = opener.return_value.open
+            open_request.side_effect = HTTPError(endpoint, 304, "Not Modified", Message(), None)
+            self.assertEqual(get_json(endpoint, TOKEN, '"v1"'), (None, '"v1"'))
+            open_request.side_effect = HTTPError(endpoint, 401, "Unauthorized", Message(), None)
+            with self.assertRaises(VantageHTTPError) as raised:
+                get_json(endpoint, TOKEN)
+            self.assertEqual(raised.exception.code, 401)
+
+    def test_urllib_transport_reads_retry_after_without_response_stream(self):
+        identity = Identity("https://example.test/v1/logs", TOKEN, "fingerprint", "account")
         headers = Message()
-        headers["Retry-After"] = "22"
-        transport.open.side_effect = HTTPError(DEFAULT_INGEST_ENDPOINT, 503, "retry", headers, None)
-        with self.assertRaises(sender.ExportUnavailable) as error:
-            sender.export(rows, TOKEN)
-        self.assertEqual(error.exception.retry_after, 22)
-        self.assertEqual(error.exception.http_status, 503)
+        headers["Retry-After"] = "15"
+        with patch("attribution_sender.urllib.request.build_opener") as opener:
+            opener.return_value.open.side_effect = HTTPError(
+                identity.endpoint, 429, "Too Many Requests", headers, None
+            )
+            self.assertEqual(urllib_request(identity, b"payload"), (429, "15"))
+
+    def test_validates_account_from_server_and_rejects_personal_and_wrong_tool(self):
+        from configuration import validate_token
+
+        endpoint = "https://HOST/v1/logs"
+        response = {"ok": True, "account": "opaque-account", "enabled_tools": ["claude_code"], "kind": "organization"}
+        with patch("configuration.get_json", return_value=(response, None)) as get:
+            self.assertEqual(validate_token(endpoint, TOKEN), ("opaque-account", ""))
+            get.assert_called_once_with("https://HOST/v1/token/validate", TOKEN)
+            for wrong in ({"kind": "personal"}, {"enabled_tools": ["codex"]}):
+                get.return_value = ({**response, **wrong}, None)
+                with self.assertRaises(VantageHTTPError):
+                    validate_token(endpoint, TOKEN)
 
 
 if __name__ == "__main__":

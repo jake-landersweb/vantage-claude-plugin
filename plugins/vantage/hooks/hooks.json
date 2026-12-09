@@ -35,6 +35,55 @@
           }
         ]
       }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"$CLAUDE_PLUGIN_ROOT/scripts/run_vantage_hook.sh\"",
+            "timeout": 8,
+            "shell": "bash"
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"$CLAUDE_PLUGIN_ROOT/scripts/run_vantage_hook.sh\"",
+            "timeout": 8,
+            "shell": "bash"
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"$CLAUDE_PLUGIN_ROOT/scripts/run_vantage_hook.sh\"",
+            "timeout": 8,
+            "shell": "bash"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"$CLAUDE_PLUGIN_ROOT/scripts/run_vantage_hook.sh\"",
+            "timeout": 8,
+            "shell": "bash"
+          }
+        ],
+        "matcher": "^(Agent|Task)$"
+      }
     ]
   }
 }

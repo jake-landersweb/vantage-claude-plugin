@@ -1,31 +1,32 @@
-from concurrent.futures import ThreadPoolExecutor
 import json
 import os
-from pathlib import Path
 import sys
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
-
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "plugins" / "vantage" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import attribution_sender as sender
+import diagnostics
 from attribution import hook
 from configuration import (
     CLASSIFIER_TOKEN_ENV,
     INGEST_ENDPOINT_ENV,
+    INGEST_TOKEN_ENV,
+    Identity,
     VantageHTTPError,
-    refresh_classifier,
+    classifier_state,
 )
-import diagnostics
-
+from outbox import outbox, queue_event, queue_status
+from wire import event
 
 TOKEN = "vntg_ti_test.diagnostics.signature"
-CLASSIFIER_TOKEN = "vntg_cr_test.classifier.signature"
 
 
 class FakeResponse:
@@ -51,10 +52,13 @@ class DiagnosticsTest(unittest.TestCase):
         env = patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
-        os.environ.pop(diagnostics.INGEST_TOKEN_ENV, None)
+        os.environ.pop(INGEST_TOKEN_ENV, None)
         os.environ.pop(INGEST_ENDPOINT_ENV, None)
         os.environ.pop(CLASSIFIER_TOKEN_ENV, None)
         os.environ.pop("VANTAGE_MCP_UNAVAILABLE", None)
+        validator = patch("diagnostics.validate_token", return_value=("account", ""))
+        self.validator = validator.start()
+        self.addCleanup(validator.stop)
 
     def test_diagnostics_endpoint_derives_from_ingest_endpoint(self):
         self.assertEqual(diagnostics.diagnostics_endpoint(), "https://ingest.vantage.sh/v1/diagnostics/logs")
@@ -72,13 +76,20 @@ class DiagnosticsTest(unittest.TestCase):
     def test_report_error_sends_otlp_json_and_throttles_repeats(self):
         opener = MagicMock()
         opener.open.return_value = FakeResponse()
-        with patch.dict(os.environ, {diagnostics.INGEST_TOKEN_ENV: TOKEN}), patch(
+        with patch.dict(os.environ, {INGEST_TOKEN_ENV: TOKEN}), patch(
             "diagnostics.urllib.request.build_opener", return_value=opener
         ), patch("diagnostics.start_background") as start:
             for expected in (True, False):
-                self.assertEqual(diagnostics.report_error(
-                    self.home, "classifier_fetch_failed", "configuration", hook="SessionStart", http_status=502,
-                ), expected)
+                self.assertEqual(
+                    diagnostics.report_error(
+                        self.home,
+                        "classifier_fetch_failed",
+                        "configuration",
+                        hook="SessionStart",
+                        http_status=502,
+                    ),
+                    expected,
+                )
             opener.open.assert_not_called()
             start.assert_called_once()
             script, payload = start.call_args.args
@@ -93,10 +104,7 @@ class DiagnosticsTest(unittest.TestCase):
         self.assertEqual(request.get_header("Content-type"), "application/json")
 
         payload = json.loads(request.data)
-        resource_attrs = {
-            item["key"]: item["value"]
-            for item in payload["resourceLogs"][0]["resource"]["attributes"]
-        }
+        resource_attrs = {item["key"]: item["value"] for item in payload["resourceLogs"][0]["resource"]["attributes"]}
         self.assertEqual(resource_attrs["service.name"], {"stringValue": "vantage-claude-plugin"})
         self.assertEqual(resource_attrs["process.runtime.name"], {"stringValue": "python"})
         self.assertIn("process.runtime.version", resource_attrs)
@@ -117,9 +125,9 @@ class DiagnosticsTest(unittest.TestCase):
         opener.open.side_effect = HTTPError(
             "https://ingest.vantage.sh/v1/diagnostics/logs", 503, "Service Unavailable", {}, None
         )
-        with patch.dict(os.environ, {diagnostics.INGEST_TOKEN_ENV: TOKEN}):
-            with patch("diagnostics.urllib.request.build_opener", return_value=opener):
-                self.assertFalse(diagnostics.send_diagnostic(b"{}"))
+        env = patch.dict(os.environ, {INGEST_TOKEN_ENV: TOKEN})
+        with env, patch("diagnostics.urllib.request.build_opener", return_value=opener):
+            self.assertFalse(diagnostics.send_diagnostic(b"{}"))
 
     def test_concurrent_callers_claim_each_interval_once(self):
         callers = 12
@@ -136,23 +144,21 @@ class DiagnosticsTest(unittest.TestCase):
 
     def test_unavailable_throttle_skips_delivery(self):
         (self.home / "vantage").touch()
-        with patch.dict(os.environ, {diagnostics.INGEST_TOKEN_ENV: TOKEN}), patch(
-            "diagnostics.start_background"
-        ) as start:
+        with patch.dict(os.environ, {INGEST_TOKEN_ENV: TOKEN}), patch("diagnostics.start_background") as start:
             self.assertFalse(diagnostics.report_error(self.home, "local_state_error", "attribution"))
             start.assert_not_called()
 
     def test_worker_launch_failure_is_best_effort(self):
-        with patch.dict(os.environ, {diagnostics.INGEST_TOKEN_ENV: TOKEN}), patch(
+        with patch.dict(os.environ, {INGEST_TOKEN_ENV: TOKEN}), patch(
             "diagnostics.start_background", side_effect=OSError()
         ):
             self.assertFalse(diagnostics.report_error(self.home, "local_state_error", "attribution"))
 
     def test_refresh_classifier_reports_http_failure(self):
-        with patch.dict(os.environ, {CLASSIFIER_TOKEN_ENV: CLASSIFIER_TOKEN}):
-            with patch("configuration.get_json", side_effect=VantageHTTPError(503)):
-                with patch("diagnostics.report_error") as report:
-                    refresh_classifier(self.home)
+        identity = Identity("https://ingest.vantage.sh/v1/logs", TOKEN, "fingerprint", "account")
+        failed_fetch = patch("configuration.get_json", side_effect=VantageHTTPError(503))
+        with outbox(self.home) as connection, failed_fetch, patch("diagnostics.report_error") as report:
+            self.assertEqual(classifier_state(self.home, connection, identity, "SessionStart"), {})
         report.assert_called_once_with(
             self.home,
             "classifier_fetch_failed",
@@ -161,17 +167,20 @@ class DiagnosticsTest(unittest.TestCase):
             http_status=503,
         )
 
-    def test_mcp_unavailable_reports_warning(self):
-        with patch.dict(os.environ, {"VANTAGE_MCP_UNAVAILABLE": "1"}):
-            with patch("attribution.git_observation", return_value=("repo", {"repository": "core"})):
-                with patch("attribution.report_error") as report:
-                    result = hook(self.home, {
-                        "hook_event_name": "UserPromptSubmit",
-                        "session_id": "session",
-                        "prompt_id": "550e8400-e29b-41d4-a716-446655440000",
-                        "cwd": str(self.home),
-                    })
-        self.assertIsNone(result)
+    @patch("outbox.validate_token", return_value=("account", ""))
+    @patch("attribution.git_observation", return_value=(None, {"git_user_email": "user@example.test"}))
+    @patch("attribution.classifier_state", return_value={})
+    @patch("attribution.start_sender")
+    def test_mcp_unavailable_reports_warning(self, _sender, _classifier, _git, _validator):
+        env = {INGEST_TOKEN_ENV: TOKEN, "VANTAGE_MCP_UNAVAILABLE": "1", "CLAUDE_CODE_VERSION": "2.1.326"}
+        payload = {
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "session",
+            "prompt_id": "550e8400-e29b-41d4-a716-446655440000",
+            "cwd": str(self.home),
+        }
+        with patch.dict(os.environ, env), patch("attribution.report_error") as report:
+            self.assertIsNone(hook(self.home, payload))
         report.assert_called_once_with(
             self.home,
             "mcp_unavailable",
@@ -181,24 +190,40 @@ class DiagnosticsTest(unittest.TestCase):
         )
 
     def test_export_failures_commit_before_reporting(self):
+        identity = Identity("https://ingest.vantage.sh/v1/logs", TOKEN, "fingerprint", "account")
+
+        def queue_turn(home, identifier):
+            with outbox(home) as connection, connection:
+                queue_event(
+                    connection, identity.scope, identifier, 1000, event("turn_attribution", "session", None, {})
+                )
+
         def queue_another_turn(home, *_args, **_kwargs):
-            sender.queue_turn(home, TOKEN, "session", "next-turn", {}, {})
+            queue_turn(home, "next-turn")
 
         failures = (
-            (sender.ExportUnavailable(http_status=429), "ingest_unavailable", {"pending": 2, "rejected": 0}),
-            (sender.ExportRejected(http_status=400), "ingest_rejected", {"pending": 1, "rejected": 1}),
+            (429, "ingest_unavailable", (0, 0), 2, 0),
+            (400, "ingest_rejected", (1, 0), 1, 1),
         )
-        for error, code, counts in failures:
+        for status, code, result, pending, dead_letter in failures:
             home = self.home / code
-            with self.subTest(code=code), patch.dict(os.environ, {sender.INGEST_TOKEN_ENV: TOKEN}):
-                sender.queue_turn(home, TOKEN, "session", "first-turn", {}, {})
-                with patch("attribution_sender.export", side_effect=error), patch(
-                    "attribution_sender.report_error",
-                    side_effect=queue_another_turn,
-                ) as report:
-                    self.assertEqual(sender.flush(home), 0)
-                report.assert_called_once_with(home, code, "attribution_sender", http_status=error.http_status)
-                self.assertEqual(sender.queue_status(home), counts)
+            with self.subTest(status=status):
+                queue_turn(home, "first-turn")
+                with outbox(home) as connection, patch("attribution_sender.export", return_value=(status, "")):
+                    with patch("attribution_sender.report_error", side_effect=queue_another_turn) as report:
+                        self.assertEqual(sender.deliver(home, connection, identity), result)
+                    report.assert_called_once_with(home, code, "attribution_sender", http_status=status)
+                    counts = queue_status(connection, identity)
+                    self.assertEqual((counts["pending"], counts["dead_letter"]), (pending, dead_letter))
+
+    def test_worker_checks_organization_token_before_sending(self):
+        self.validator.side_effect = VantageHTTPError(403)
+        with patch.dict(os.environ, {INGEST_TOKEN_ENV: TOKEN}), patch(
+            "diagnostics.urllib.request.build_opener"
+        ) as opener:
+            self.assertFalse(diagnostics.send_diagnostic(b"{}"))
+            self.validator.assert_called_once_with("https://ingest.vantage.sh/v1/logs", TOKEN)
+            opener.assert_not_called()
 
 
 if __name__ == "__main__":
