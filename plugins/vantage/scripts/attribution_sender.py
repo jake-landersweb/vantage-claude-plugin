@@ -114,10 +114,11 @@ def queue_turn(home, token, session_id, prompt_id, observation, tags):
     commit = observation.get("commit")
     if isinstance(commit, str):
         facts["head"] = commit
+    git_tags = {"ticket_id": facts["ticket"]} if facts.get("ticket") else {}
     state = {
         "ended_ns": ended_ns,
         "git": [{"facts": facts}] if facts else [],
-        "tags": tags,
+        "tags": {**git_tags, **tags},
     }
     payload = {
         "agent": "claude_code",
