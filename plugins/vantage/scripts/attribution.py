@@ -91,6 +91,7 @@ def emit_turn(connection, scope, session_id, prompt_id, started, ended, snapshot
     ticket = facts.get("ticket")
     if "ticket_id" not in tags and len(tags) < MAX_TAGS and tag_value(ticket):
         tags = {**tags, "ticket_id": ticket}
+    # Keep one outbox row per turn. The wire ID also includes its revision.
     queue_event(
         connection,
         scope,

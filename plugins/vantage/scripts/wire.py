@@ -4,6 +4,7 @@ import json
 import platform
 import re
 import struct
+import uuid
 from pathlib import Path
 
 from configuration import read_json
@@ -112,7 +113,11 @@ def encode_logs(rows):
     records = []
     for row in rows:
         attributes = json.loads(row["document"])
-        attributes["vntg.event.id"] = row["id"]
+        identifier = row["id"]
+        if attributes["event.name"] == "vntg.event.turn_attribution":
+            # Keep each revision in ClickHouse even if an older retry arrives later.
+            identifier = str(uuid.uuid5(uuid.UUID(identifier), str(row["revision"])))
+        attributes["vntg.event.id"] = identifier
         attributes["vntg.event.revision"] = row["revision"]
         # ExportLogsServiceRequest.resource_logs -> ResourceLogs.scope_logs
         # -> ScopeLogs.log_records. LogRecord.time_unix_nano is fixed64.

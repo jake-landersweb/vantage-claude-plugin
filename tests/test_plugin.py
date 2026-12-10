@@ -26,6 +26,7 @@ from configuration import (
 )
 from outbox import DAY, outbox
 from vantage import mcp_result
+from wire import attribute, encode_logs
 
 TOKEN = "vntg_ti_example.ingest.signature"
 LEGACY_TOKEN = "vntg_cr_example.classifier.signature"
@@ -222,6 +223,25 @@ class PluginTest(unittest.TestCase):
         self.assertEqual(inherited["vntg.tag.hooks_ran"], "true")
         self.assertNotIn("vntg.tag.classifier_ran", inherited)
         self.assertNotIn("vntg.meta.classifier_ran", inherited)
+
+    def test_wire_event_id_changes_on_stop_and_stays_stable_on_retry(self):
+        def exported_id(row):
+            with patch("wire.attribute", wraps=attribute) as encode_attribute:
+                encode_logs([row])
+            return next(value for (key, value), _ in encode_attribute.call_args_list if key == "vntg.event.id")
+
+        self.hook("UserPromptSubmit")
+        initial, _ = self.events()[0]
+        initial_id = exported_id(initial)
+        self.hook("Stop")
+        stopped, _ = self.events()[0]
+
+        self.assertEqual(initial["revision"], 1)
+        self.assertEqual(stopped["revision"], 2)
+        self.assertEqual(initial["id"], stopped["id"])
+        self.assertEqual(initial["timestamp_ns"], stopped["timestamp_ns"])
+        self.assertNotEqual(initial_id, exported_id(stopped))
+        self.assertEqual(initial_id, exported_id(initial))
 
     def test_branch_ticket_is_exported_at_prompt_and_stop_without_classifier(self):
         self.classifier.return_value = ({"rules": []}, None)
