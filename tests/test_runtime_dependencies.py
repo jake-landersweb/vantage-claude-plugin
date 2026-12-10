@@ -1,5 +1,6 @@
 import ast
 from pathlib import Path
+import pkgutil
 import sys
 import sysconfig
 import unittest
@@ -10,15 +11,22 @@ SCRIPTS = ROOT / "plugins" / "vantage" / "scripts"
 def stdlib_modules():
     if hasattr(sys, "stdlib_module_names"):
         return set(sys.stdlib_module_names)
-    stdlib_dir = Path(sysconfig.get_paths()["stdlib"]).resolve()
+    paths = sysconfig.get_paths()
+    stdlib_dirs = []
+    candidates = [
+        Path(paths["stdlib"]).resolve(),
+        Path(paths["platstdlib"]).resolve(),
+        Path(paths["platstdlib"]).resolve() / "lib-dynload",
+        Path(paths["stdlib"]).resolve() / "lib-dynload",
+        Path(sys.base_prefix).resolve() / "DLLs",
+    ]
+    for directory in candidates:
+        if directory.is_dir() and directory not in stdlib_dirs:
+            stdlib_dirs.append(directory)
     names = set(sys.builtin_module_names)
-    for entry in stdlib_dir.iterdir():
-        if entry.name == "site-packages":
-            continue
-        if entry.suffix == ".py":
-            names.add(entry.stem)
-        elif entry.is_dir() and (entry / "__init__.py").is_file():
-            names.add(entry.name)
+    for module in pkgutil.iter_modules([str(directory) for directory in stdlib_dirs]):
+        if module.name != "site-packages":
+            names.add(module.name)
     return names
 
 def imported_top_level_modules(path):
