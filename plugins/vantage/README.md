@@ -36,7 +36,7 @@ The shared token identifies the feed. When joining attribution to native usage o
 
 ## Runtime requirements
 
-Python 3.9 or newer with SQLite is required. Hooks can use common macOS Python installations, `python`, or the Windows `py` launcher when `python3` is unavailable. On Windows the plugin hooks use Git Bash. The plugin's MCP manifest runs `python3` directly on every platform. Make that command available on Claude Code's PATH to enable classifier calls. When hooks run through a fallback, they still capture Git context and drain queued events.
+Python 3.8 or newer with SQLite is required. Hooks can use common macOS Python installations, `python`, or the Windows `py` launcher when `python3` is unavailable. On Windows the plugin hooks use Git Bash. The plugin's MCP manifest runs `python3` directly on every platform. Make that command available on Claude Code's PATH to enable classifier calls. When hooks run through a fallback, they still capture Git context and drain queued events.
 
 ## Hook behavior
 

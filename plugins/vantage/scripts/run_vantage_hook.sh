@@ -5,7 +5,7 @@ usable_python() {
     if [ "$1" = /usr/bin/python3 ] && [ "$(uname -s)" = Darwin ]; then
         xcode-select -p >/dev/null 2>&1 || return 1
     fi
-    "$@" -E -s -B -c 'import sqlite3, sys; sys.exit(sys.version_info < (3, 9))' </dev/null >/dev/null 2>&1
+    "$@" -E -s -B -c 'import sqlite3, sys; sys.exit(sys.version_info < (3, 8))' </dev/null >/dev/null 2>&1
 }
 
 # MCP uses python3 directly. A hook running through a fallback can still save

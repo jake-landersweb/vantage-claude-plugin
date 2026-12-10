@@ -145,7 +145,8 @@ def get_json(url, token):
             raise SetupError("Vantage returned a response that was too large.")
         result = json.loads(body)
     except urllib.error.HTTPError as error:
-        error.close()
+        if error.fp is not None:
+            error.close()
         raise VantageHTTPError(error.code) from None
     except (OSError, ValueError, http.client.HTTPException) as error:
         raise SetupError("Could not read the Vantage response.") from error
