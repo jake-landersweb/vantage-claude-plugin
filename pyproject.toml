@@ -1,0 +1,26 @@
+[project]
+name = "vantage-claude-plugin"
+version = "0.0.0"
+description = "Claude Code usage attribution for Vantage"
+readme = "README.md"
+requires-python = ">=3.8"
+license = "MIT"
+dependencies = []
+
+[dependency-groups]
+dev = [
+  "ruff>=0.11,<1",
+]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+target-version = "py38"
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+ignore = ["E302", "E305", "E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*.py" = ["E402"]
