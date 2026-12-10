@@ -60,7 +60,9 @@ def github_repository(cwd):
         remote = re.sub(r"^([\w.-]+@)?([\w.-]+):", r"ssh://\2/", remote)
     try:
         url = urlsplit(remote)
-        repo = url.path.strip("/").removesuffix(".git")
+        repo = url.path.strip("/")
+        if repo.endswith(".git"):
+            repo = repo[:-len(".git")]
         if url.hostname == "github.com" and url.scheme in {"https", "http", "ssh", "git"}:
             if GITHUB_REPOSITORY.fullmatch(repo):
                 return f"github.com/{repo}"
@@ -79,13 +81,15 @@ def git_observation(cwd):
     if git_dir != common_dir:
         repository = common_dir.parent.name if common_dir.name == ".git" else common_dir.stem
 
-    branch = git(cwd, "symbolic-ref", "--quiet", "HEAD").removeprefix("refs/heads/")
+    branch = git(cwd, "symbolic-ref", "--quiet", "HEAD")
+    if branch.startswith("refs/heads/"):
+        branch = branch[len("refs/heads/"):]
     commit = git(cwd, "rev-parse", "--quiet", "--verify", "HEAD^{commit}")
     if not GIT_OID.fullmatch(commit):
         commit = ""
     default_ref = git(cwd, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
     if default_ref.startswith("refs/remotes/origin/"):
-        default_ref = default_ref.removeprefix("refs/remotes/")
+        default_ref = default_ref[len("refs/remotes/"):]
     else:
         default_ref = ""
     tickets = set(TICKET.findall(branch))
@@ -130,6 +134,13 @@ def connect(home):
                 PRIMARY KEY (session_id, turn_id)
             );
         """)
+        if connection.execute("PRAGMA user_version").fetchone()[0] < 1:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if connection.execute("PRAGMA user_version").fetchone()[0] < 1:
+                    connection.execute("ALTER TABLE turns ADD COLUMN classifier_ran INTEGER NOT NULL DEFAULT 0")
+                    connection.execute("ALTER TABLE previous_turns ADD COLUMN classifier_ran INTEGER NOT NULL DEFAULT 0")
+                    connection.execute("PRAGMA user_version = 1")
         with connection:
             yield connection
     finally:
@@ -157,7 +168,8 @@ def begin_turn(home, session_id, prompt_id, cwd):
         connection.execute(
             """
             INSERT OR REPLACE INTO previous_turns
-            SELECT session_id, turn_id, observation, tags, ? FROM turns
+                (session_id, turn_id, observation, tags, superseded_at, classifier_ran)
+            SELECT session_id, turn_id, observation, tags, ?, classifier_ran FROM turns
             WHERE session_id = ? AND turn_id != ?
             """,
             (now, session_id, prompt_id),
@@ -171,7 +183,8 @@ def begin_turn(home, session_id, prompt_id, cwd):
                 scope = excluded.scope,
                 classifier = excluded.classifier,
                 observation = excluded.observation,
-                tags = excluded.tags
+                tags = excluded.tags,
+                classifier_ran = CASE WHEN turns.turn_id = excluded.turn_id THEN turns.classifier_ran ELSE 0 END
             """,
             (session_id, prompt_id, scope, classifier, json.dumps(observation), inherited),
         )
@@ -197,7 +210,7 @@ def set_turn_attribution(home, session_id, prompt_id, tags):
         # A classifier refresh affects subsequent turns. The current turn's
         # session and prompt IDs determine whether its attribution can be saved.
         updated = connection.execute(
-            "UPDATE turns SET tags = ? WHERE session_id = ? AND turn_id = ? AND classifier != ''",
+            "UPDATE turns SET tags = ?, classifier_ran = 1 WHERE session_id = ? AND turn_id = ? AND classifier != ''",
             (json.dumps(tags, sort_keys=True), session_id, prompt_id),
         ).rowcount
     if updated != 1:
@@ -211,20 +224,23 @@ def enqueue_completed_turn(home, session_id, prompt_id, cwd):
     with connect(home) as connection:
         turn = connection.execute(
             """
-            SELECT observation, tags FROM turns WHERE session_id = ? AND turn_id = ?
+            SELECT observation, tags, classifier_ran FROM turns WHERE session_id = ? AND turn_id = ?
             UNION ALL
-            SELECT observation, tags FROM previous_turns WHERE session_id = ? AND turn_id = ?
+            SELECT observation, tags, classifier_ran FROM previous_turns WHERE session_id = ? AND turn_id = ?
             LIMIT 1
             """,
             (session_id, prompt_id, session_id, prompt_id),
         ).fetchone()
     if turn:
-        observation, tags = turn
+        observation, tags, classifier_ran = turn
         facts = json.loads(observation)
         if isinstance(cwd, str) and Path(cwd).is_absolute():
             _, latest_facts = git_observation(Path(cwd))
             facts = latest_facts or facts
-        queue_turn(home, token, session_id, prompt_id, facts, json.loads(tags or "{}"))
+        queue_turn(
+            home, token, session_id, prompt_id, facts, json.loads(tags or "{}"),
+            classifier_ran=bool(classifier_ran),
+        )
         with connect(home) as connection:
             connection.execute(
                 "DELETE FROM previous_turns WHERE session_id = ? AND turn_id = ?", (session_id, prompt_id)
