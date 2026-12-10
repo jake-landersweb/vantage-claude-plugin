@@ -6,6 +6,7 @@ import sys
 from attribution import hook, set_turn_attribution
 from attribution_sender import flush, ingest_token, queue_status
 from configuration import SetupError, claude_home, classifier_state, ingest_endpoint
+from diagnostics import report_error
 
 
 TOOL = {
@@ -90,9 +91,13 @@ def main():
     )
     action = parser.parse_args().action
     home = claude_home()
+    hook_event = None
     try:
         if action == "hook":
-            result = hook(home, json.load(sys.stdin))
+            payload = json.load(sys.stdin)
+            if isinstance(payload, dict) and isinstance(payload.get("hook_event_name"), str):
+                hook_event = payload["hook_event_name"]
+            result = hook(home, payload)
             if result:
                 print(json.dumps(result))
         elif action == "mcp":
@@ -111,6 +116,7 @@ def main():
             }, indent=2))
     except (ValueError, *LOCAL_ERRORS) as error:
         if action == "hook":
+            report_error(home, "local_state_error", "attribution", hook=hook_event)
             return 0
         message = str(error) if isinstance(error, SetupError) else "Local Vantage state is unavailable."
         print(message, file=sys.stderr)

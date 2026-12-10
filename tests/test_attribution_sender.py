@@ -35,6 +35,9 @@ class SenderTest(unittest.TestCase):
         os.environ.pop(sender.INGEST_TOKEN_ENV, None)
         os.environ.pop(INGEST_ENDPOINT_ENV, None)
         os.environ.pop(CLASSIFIER_TOKEN_ENV, None)
+        report = patch("attribution_sender.report_error")
+        self.report_error = report.start()
+        self.addCleanup(report.stop)
 
     def managed(self, token=TOKEN):
         return patch.dict(os.environ, {sender.INGEST_TOKEN_ENV: token})
@@ -311,7 +314,7 @@ class SenderTest(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 sender.flush(self.home)
             self.assertEqual(sender.queue_status(self.home)["pending"], 1)
-            with patch("attribution_sender.subprocess.Popen") as spawn:
+            with patch("background.subprocess.Popen") as spawn:
                 hook(self.home, {"hook_event_name": "SessionStart"})
                 args, options = spawn.call_args
                 self.assertEqual(args[0][-1], "flush-attribution")
@@ -385,6 +388,7 @@ class SenderTest(unittest.TestCase):
         with self.assertRaises(sender.ExportUnavailable) as error:
             sender.export(rows, TOKEN)
         self.assertEqual(error.exception.retry_after, 22)
+        self.assertEqual(error.exception.http_status, 503)
 
 
 if __name__ == "__main__":

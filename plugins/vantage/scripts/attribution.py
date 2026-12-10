@@ -18,6 +18,7 @@ from configuration import (
     settings_lock,
     write_private_text,
 )
+from diagnostics import report_error
 from github import GITHUB_REPOSITORY
 
 
@@ -271,7 +272,10 @@ def hook(home, payload):
     if not isinstance(cwd, str) or not Path(cwd).is_absolute():
         return None
     state, inherited = begin_turn(home, session_id, prompt_id, Path(cwd))
-    if not state or os.environ.get("VANTAGE_MCP_UNAVAILABLE") == "1":
+    if os.environ.get("VANTAGE_MCP_UNAVAILABLE") == "1":
+        report_error(home, "mcp_unavailable", "attribution", hook="UserPromptSubmit", severity="warn")
+        return None
+    if not state:
         return None
 
     reference = {"session_id": session_id, "prompt_id": prompt_id}
