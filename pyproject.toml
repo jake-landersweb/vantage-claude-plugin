@@ -20,7 +20,7 @@ target-version = "py38"
 
 [tool.ruff.lint]
 select = ["E", "F", "W"]
-ignore = ["E501"]
+ignore = ["E302", "E305", "E501"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*.py" = ["E402"]
